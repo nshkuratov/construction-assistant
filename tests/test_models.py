@@ -62,3 +62,128 @@ def test_draft_skipped_defaults_empty_and_old_json_loads():
     assert Draft.model_validate(old).skipped == []
     d.skipped.append(SkippedItem(source_text="бетон 5 кубов", reason="нет в смете"))
     assert Draft.model_validate(d.model_dump(mode="json")).skipped[0].source_text == "бетон 5 кубов"
+
+
+# --- Оконные заказы ---
+
+
+def make_order_item(**kwargs):
+    from src.models import OrderItem
+
+    kwargs.setdefault("item_id", "i1")
+    return OrderItem(**kwargs)
+
+
+def test_order_item_missing_values_stay_none_without_guesses():
+    item = make_order_item()
+    assert item.product_type is None  # не подменяется на «Окно»
+    assert item.quantity is None  # не подставляется 1
+    assert item.width_mm is None and item.height_mm is None
+
+
+@pytest.mark.parametrize("field", ["width_mm", "height_mm", "quantity"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_order_item_rejects_non_positive_numbers(field, value):
+    with pytest.raises(ValidationError):
+        make_order_item(**{field: value})
+
+
+def test_order_item_rejects_fractional_quantity():
+    with pytest.raises(ValidationError):
+        make_order_item(quantity=2.5)
+
+
+def test_order_item_accepts_integral_float_quantity():
+    assert make_order_item(quantity=2.0).quantity == 2
+
+
+def test_order_item_forbids_unknown_keys():
+    with pytest.raises(ValidationError):
+        make_order_item(width_sm=100)
+
+
+def test_order_draft_version_starts_at_one():
+    from src.models import OrderDraft
+
+    OrderDraft(draft_id="d1")
+    with pytest.raises(ValidationError):
+        OrderDraft(draft_id="d1", version=0)
+
+
+def test_order_requires_at_least_one_item():
+    from datetime import datetime
+
+    from src.models import Order
+
+    with pytest.raises(ValidationError):
+        Order(
+            order_id="A-1",
+            created_at=datetime(2026, 11, 24, 12, 0),
+            telegram_user_id=7,
+            customer_name="Павел",
+            phone="+375 (29) 000-00-21",
+            items=[],
+        )
+
+
+def test_order_rejects_unknown_status():
+    from datetime import datetime
+
+    from src.models import Order
+
+    with pytest.raises(ValidationError):
+        Order(
+            order_id="A-1",
+            created_at=datetime(2026, 11, 24, 12, 0),
+            telegram_user_id=7,
+            customer_name="Павел",
+            phone="+375 (29) 000-00-21",
+            items=[make_order_item(product_type="Окно", width_mm=1, height_mm=1, quantity=1)],
+            status="Оплачен",
+        )
+
+
+def test_order_default_status_is_new():
+    from datetime import datetime
+
+    from src.models import ORDER_STATUSES, Order
+
+    order = Order(
+        order_id="A-1",
+        created_at=datetime(2026, 11, 24, 12, 0),
+        telegram_user_id=7,
+        customer_name="Павел",
+        phone="+375 (29) 000-00-21",
+        items=[make_order_item(product_type="Окно", width_mm=1, height_mm=1, quantity=1)],
+    )
+    assert order.status == "Новый"
+    assert ORDER_STATUSES == ("Новый", "В работе", "Готов", "Отменён")
+
+
+def test_session_round_trip_keeps_order_draft_and_history():
+    from src.models import CustomerContact, OrderDraft
+
+    draft = OrderDraft(
+        draft_id="d1",
+        items=[make_order_item(product_type="Окно", width_mm=1000, height_mm=1200, quantity=2)],
+        contact=CustomerContact(name="Павел"),
+    )
+    s = ChatSession(
+        chat_id=7,
+        order_draft=draft,
+        telegram_user_id=42,
+        history=[{"user": "окно 1000х1200", "bot": "какой телефон?"}],
+    )
+    restored = ChatSession.model_validate_json(s.model_dump_json())
+    assert restored == s
+    assert restored.order_draft.items[0].width_mm == 1000
+    assert restored.telegram_user_id == 42
+    assert restored.history == s.history
+
+
+def test_session_without_new_fields_still_loads():
+    old = ChatSession(chat_id=7).model_dump(mode="json")
+    old.pop("order_draft")
+    old.pop("telegram_user_id")
+    restored = ChatSession.model_validate(old)
+    assert restored.order_draft is None and restored.telegram_user_id is None

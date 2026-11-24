@@ -144,10 +144,76 @@ class CommitResult(_Strict):
     crm_pending: list[dict] = Field(default_factory=list)
 
 
+# --- Оконные заказы (новый контур) ---
+# Python не доверяет значениям, вычисленным моделью: размеры, количество и телефон
+# нормализуются функциями из src/domain/orders.py, а недостающие поля вычисляются
+# там же по фактически заполненным полям, а не берутся из ответа модели.
+
+ORDER_STATUSES = ("Новый", "В работе", "Готов", "Отменён")
+OrderStatus = Literal["Новый", "В работе", "Готов", "Отменён"]
+
+
+class OrderItem(_Strict):
+    """Одно изделие заказа. Отсутствующие значения остаются ``None``: тип не заменяется
+    на «Окно», количество не подставляется как 1 — незаполненное уточняется у клиента."""
+
+    item_id: str
+    product_type: str | None = None
+    width_mm: int | None = Field(default=None, gt=0)
+    height_mm: int | None = Field(default=None, gt=0)
+    quantity: int | None = Field(default=None, gt=0)
+    source_text: str = ""
+
+
+class CustomerContact(_Strict):
+    """Контакты заказа целиком. Имя и телефон обязательны для сохранения (проверяет
+    ``draft_ready``), почта опциональна. Профиль Telegram сюда не попадает."""
+
+    name: str | None = None
+    phone: str | None = None
+    email: str | None = None
+
+
+class OrderDraft(_Strict):
+    """Черновик заказа до подтверждения. ``version`` растёт с каждым изменением,
+    чтобы устаревшие кнопки не применялись к новой версии."""
+
+    draft_id: str
+    version: int = 1
+    items: list[OrderItem] = Field(default_factory=list)
+    contact: CustomerContact = Field(default_factory=CustomerContact)
+    status: Literal["pending", "committed"] = "pending"
+
+    @field_validator("version")
+    @classmethod
+    def _order_version_positive(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("version starts at 1")
+        return v
+
+
+class Order(_Strict):
+    """Сохранённый заказ: одна строка вкладки «Заказы». Создаётся только сервисом
+    подтверждённой записи; из Telegram хранится лишь технический ``telegram_user_id``."""
+
+    order_id: str
+    created_at: datetime
+    telegram_user_id: int
+    customer_name: str
+    phone: str
+    email: str | None = None
+    items: list[OrderItem] = Field(min_length=1)
+    status: OrderStatus = "Новый"
+
+
 class ChatSession(_Strict):
     chat_id: int
     site_id: str | None = None
     draft: Draft | None = None
+    # Новый контур: черновик оконного заказа и доверенный Telegram ID владельца
+    # (берётся из Update.effective_user.id, а не из текста сообщения или ответа модели).
+    order_draft: OrderDraft | None = None
+    telegram_user_id: int | None = None
     clarification: Clarification | None = None
     ui: UiState = Field(default_factory=UiState)
     card_message_id: int | None = None
