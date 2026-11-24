@@ -28,4 +28,4 @@ def test_mcp_server_boots_and_lists_every_seeded_tool():
     )
     out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=False)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "14"
+    assert out.stdout.strip() == "10"

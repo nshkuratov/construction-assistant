@@ -2,8 +2,9 @@
 
 Он следует плейбуку по простым текстовым правилам и вызывает настоящие обработчики MCP-инструментов
 в том же процессе, поэтому сессия заканчивается в том же состоянии, что и после настоящего харнесса.
-Это не языковая модель: он понимает только позиции вида ``<название работы> <число> <единица>``,
-слово-день, вопрос об остатке и приветствие.
+Это не языковая модель: он понимает только заявку вида «<изделие> <размеры> <количество>» с именем и
+телефоном, простые исправления («у первого окна ширина 1100», «добавь …», «удали второе»), вопрос
+о стоимости, «мои заказы» и приветствие.
 """
 
 import asyncio
@@ -14,10 +15,93 @@ from src.mcp.cli import dispatch
 from src.models import EngineOutcome
 from src.session.store import SessionStore
 
-_ITEM = re.compile(r"^(?P<name>.+?)[\s—–-]+(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>[^\d\s,;]+)?$")
-_REMAINING = re.compile(r"сколько\s+осталось\s+(?:по\s+)?(?P<query>.+?)\??$", re.IGNORECASE)
-_DAY_WORDS = ("позавчера", "вчера")
-_OPTIONS_MAX = 3
+_PRODUCTS = {
+    "окно": "Окно",
+    "окна": "Окно",
+    "дверь": "Дверь",
+    "двери": "Дверь",
+    "дверь балконная": "Дверь балконная",
+    "балконный блок": "Балконный блок",
+}
+_SIZE = r"\d+(?:[.,]\d+)?\s*(?:х|x|×|на)\s*\d+(?:[.,]\d+)?(?:\s*(?:мм|см|м))?"
+_QTY = r"(?:\d+|один|одна|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять)(?:\s*шт\.?|\s*штук[аи]?)?"
+_ITEM = re.compile(
+    rf"(?P<ptype>дверь\s+балконная|балконный\s+блок|окно|дверь)\b"
+    rf"(?:\s+(?P<size>{_SIZE}))?"
+    rf"(?:[\s,]*[—–-]?\s*(?P<qty>{_QTY}))?",
+    re.IGNORECASE,
+)
+_QTY_FIRST = re.compile(rf"(?P<qty>{_QTY})\s+(?P<ptype>окна|окно|двери|дверь)\b", re.IGNORECASE)
+_GREETING = re.compile(r"^(привет|здравствуйте|добрый\s+(день|вечер|утро)|салют)[!. ]*$", re.IGNORECASE)
+_PRICE = re.compile(r"сколько\s+стоит|цена|поч[её]м", re.IGNORECASE)
+_VAGUE = re.compile(r"как\s+у\s+него|как\s+у\s+неё|так\s+же|то\s+же\s+самое", re.IGNORECASE)
+_MY_ORDERS = re.compile(r"мои\s+заказы|мой\s+заказ|статус\s+заказа", re.IGNORECASE)
+_PHONE = re.compile(r"\+?\d[\d\s()\-]{8,}\d")
+_NAME_AFTER_PHONE = re.compile(r"тел\S*\s+\+?[\d\s()\-]+?\s*(?P<name>[а-яё]{2,})\s*$", re.IGNORECASE)
+_NAME_BEFORE_PHONE = re.compile(r"(?P<name>[а-яё]{2,})\s*,\s*\+?\d", re.IGNORECASE)
+_UPDATE_DIM = re.compile(
+    r"(?P<num>первого|второго|третьего|четв[её]ртого)\s+\S+\s+(?P<dim>ширина|высота)\s+"
+    r"(?P<value>\d+(?:[.,]\d+)?(?:\s*(?:мм|см|м))?)",
+    re.IGNORECASE,
+)
+_REMOVE = re.compile(r"удали(?:ть)?\s+(?P<num>первое|второе|третье|четв[её]ртое)", re.IGNORECASE)
+_ORDINALS = {
+    "первого": 1,
+    "второго": 2,
+    "третьего": 3,
+    "четвёртого": 4,
+    "четвертого": 4,
+    "первое": 1,
+    "второе": 2,
+    "третье": 3,
+    "четвёртое": 4,
+    "четвертое": 4,
+}
+_ORDER_EXAMPLE = "«Нужно окно 1000х1200, 2 шт. Иван, +375 29 000-00-21»"
+
+
+def _canonical_type(word: str) -> str:
+    return _PRODUCTS[" ".join(word.lower().split())]
+
+
+def _size_fields(size: str | None) -> dict:
+    """«70 на 210 см» → width/height с единицей у каждого значения (как велит плейбук)."""
+    if not size:
+        return {}
+    unit = re.search(r"(мм|см|м)\s*$", size, re.IGNORECASE)
+    parts = re.split(r"\s*(?:х|x|×|на)\s*", size, maxsplit=1)
+    if len(parts) != 2:
+        return {}
+    width, height = parts[0].strip(), parts[1].strip()
+    if unit and not re.search(r"(?:мм|см|м)$", width, re.IGNORECASE):
+        width = f"{width} {unit[1].lower()}"
+    return {"width": width, "height": height}
+
+
+def _parse_items(text: str) -> list[dict]:
+    items = []
+    for m in _ITEM.finditer(text):
+        item = {"product_type": _canonical_type(m["ptype"]), "source_text": m[0].strip()}
+        item.update(_size_fields(m["size"]))
+        if m["qty"]:
+            item["quantity"] = m["qty"].strip()
+        items.append(item)
+    if items:
+        return items
+    for m in _QTY_FIRST.finditer(text):
+        items.append(
+            {"product_type": _canonical_type(m["ptype"]), "quantity": m["qty"].strip(), "source_text": m[0].strip()}
+        )
+    return items
+
+
+def _parse_contact(text: str) -> dict:
+    contact = {}
+    if phone := _PHONE.search(text):
+        contact["phone"] = phone[0].strip()
+    if m := _NAME_AFTER_PHONE.search(text) or _NAME_BEFORE_PHONE.search(text):
+        contact["name"] = m["name"].strip()
+    return contact
 
 
 class FakeEngine:
@@ -46,52 +130,79 @@ class FakeEngine:
         return envelope
 
     def _script(self, text: str) -> None:
-        self._call("get_session")
-        remaining = _REMAINING.match(text)
-        if remaining:
-            return self._remaining(remaining["query"])
-        items = [m for part in re.split(r"[;,]|\sи\s", text) if (m := _ITEM.match(part.strip()))]
-        if not items:
-            self._call("send_report_form")
+        session = self._call("get_session")
+        low = text.lower()
+        if _PRICE.search(low):
+            # Вопрос о стоимости — не заявка: черновик не создаём, цену не называем.
+            message = f"Это вопрос о стоимости — я не считаю цены. Чтобы оформить заказ, напишите: {_ORDER_EXAMPLE}"
+            self._call("finish_turn", outcome="answer", message=message)
+            return
+        if _GREETING.match(low):
+            self._call("send_order_form")
             self._call("finish_turn", outcome="form")
             return
-        self._report(text, items)
-
-    def _remaining(self, query: str) -> None:
-        result = self._call("get_remaining", queries=[query])["results"][0]
-        if result.get("position"):
-            p = result["position"]
-            left = p["left"]
-            message = f"{p['name']}: осталось {left:g} {p['unit']}." if left is not None else f"{p['name']}: плана нет."
-            self._call("finish_turn", outcome="answer", message=message)
-        else:
-            self._call("finish_turn", outcome="answer", message="Не нашёл такую позицию. Уточните название.")
-
-    def _report(self, text: str, items: list[re.Match]) -> None:
-        day = None
-        for word in _DAY_WORDS:
-            if word in text.lower():
-                day = self._call("resolve_date", text=word)["day"]
-                break
-        results = self._call("find_positions", queries=[m["name"] for m in items])["results"]
-        lines, unclear = [], []
-        for m, found in zip(items, results, strict=True):
-            value = float(m["value"].replace(",", "."))
-            base = {"mode": "add", "value": value, "unit": m["unit"] or "", "source_text": m[0]}
-            cands = found["candidates"]
-            if found["found"] and not found["ambiguous"]:
-                lines.append({**base, "position_id": cands[0]["position_id"]})
-            elif cands:
-                lines.append({**base, "candidates": [c["position_id"] for c in cands[:_OPTIONS_MAX]]})
-                unclear.append(m["name"])
-            else:
-                unclear.append(m["name"])
-        if not lines:
-            self._call("ask_clarification", question="Не нашёл позицию. Уточните название работы.", source_text=text)
-            self._call("finish_turn", outcome="question", message="Уточните название работы.")
+        if _MY_ORDERS.search(low):
+            return self._orders()
+        draft = session.get("draft")
+        if draft and _VAGUE.search(low):
+            # Неоднозначная ссылка без понятного referent: уточняем, а не гадаем.
+            question = "Уточните, пожалуйста, какое изделие повторить?"
+            self._call("ask_question", question=question)
+            self._call("finish_turn", outcome="question", message=question)
             return
-        self._call("propose_draft", lines=lines, day=day, replace=True)
-        if unclear:
-            self._call("finish_turn", outcome="question", message="Уточните: " + ", ".join(unclear))
+        if draft and self._maybe_update(text, draft):
+            return
+        items = _parse_items(text)
+        if not items:
+            self._call(
+                "finish_turn",
+                outcome="answer",
+                message=f"Я оформляю заказы на окна и двери. Напишите, например: {_ORDER_EXAMPLE}",
+            )
+            return
+        contact = _parse_contact(text)
+        env = self._call("propose_draft", items=items, contact=contact or None)
+        self._finish_by_missing(env)
+
+    def _finish_by_missing(self, env: dict) -> None:
+        if env["ready"]:
+            self._call(
+                "finish_turn",
+                outcome="draft",
+                message="Черновик готов. Проверьте его и подтвердите сохранение.",
+            )
+            return
+        question = f"Уточните, пожалуйста: {env['missing_fields'][0]}?"
+        self._call("ask_question", question=question)
+        self._call("finish_turn", outcome="question", message=question)
+
+    def _maybe_update(self, text: str, draft: dict) -> bool:
+        ops = []
+        if m := _UPDATE_DIM.search(text):
+            field = "width" if m["dim"].lower() == "ширина" else "height"
+            ops.append(
+                {"op": "set_item_fields", "ref": {"number": _ORDINALS[m["num"].lower()]}, field: m["value"].strip()}
+            )
+        elif m := _REMOVE.search(text):
+            ops.append({"op": "remove_item", "ref": {"number": _ORDINALS[m["num"].lower()]}})
+        elif "добав" in text.lower() and (items := _parse_items(text)):
+            ops.extend({"op": "add_item", "item": item} for item in items)
+        elif not _parse_items(text) and (contact := _parse_contact(text)):
+            ops.append({"op": "set_contact", **contact})
+        if not ops:
+            return False
+        env = self._call("update_draft", expected_version=draft["version"], ops=ops)
+        self._finish_by_missing(env)
+        return True
+
+    def _orders(self) -> None:
+        try:
+            orders = self._call("list_my_orders")["orders"]
+        except RuntimeError:
+            self._call("finish_turn", outcome="answer", message="Заказы сейчас недоступны. Попробуйте позже.")
+            return
+        if not orders:
+            message = "У вас пока нет заказов."
         else:
-            self._call("finish_turn", outcome="draft", message="Проверьте список и нажмите «Записать».")
+            message = "Ваши заказы:\n" + "\n".join(f"№ {o['order_id']} — {o['status']}" for o in orders)
+        self._call("finish_turn", outcome="answer", message=message)

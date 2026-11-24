@@ -1,6 +1,9 @@
 """Сервер FastMCP: один типизированный инструмент на каждое зарегистрированное имя, все вызываются в
 том же процессе через ``cli.dispatch`` под одной блокировкой (вызовы в процессе сервера идут по
 очереди, поэтому у файла сессии чата один писатель). Каждый вызов учитывается в ``MCP_MAX_TOOL_CALLS_PER_RUN``.
+
+Активный набор — инструменты оконного бота. Среди них нет создания заказа, смены статуса и записи
+произвольных ячеек: заказ создаёт только сервис подтверждённой записи в процессе бота.
 """
 
 import asyncio
@@ -58,96 +61,64 @@ async def ping() -> dict:
 
 @server.tool()
 async def get_session() -> dict:
-    """Текущее состояние чата: объект, черновик, уточнение, недавняя история."""
+    """Текущее состояние чата: черновик заказа с item_id, недостающие поля (вычислены Python), история."""
     return await call_tool("get_session", {})
 
 
 @server.tool()
-async def list_sites() -> dict:
-    """Объекты, с которыми может работать прораб."""
-    return await call_tool("list_sites", {})
+async def propose_draft(items: list[s.ItemArgs], contact: s.ContactArgs | None = None) -> dict:
+    """Создаёт или полностью заменяет черновик заказа из первой заявки. Никогда не создаёт заказ.
 
-
-@server.tool()
-async def select_site(site: str) -> dict:
-    """Делает объект активным для этого чата."""
-    return await call_tool("select_site", {"site": site})
-
-
-@server.tool()
-async def resolve_date(text: str) -> dict:
-    """Превращает русскую фразу о дате в дату ISO (относительно сегодняшнего дня)."""
-    return await call_tool("resolve_date", {"text": text})
-
-
-@server.tool()
-async def find_positions(queries: list[str], unit: str | None = None, limit: int = 5) -> dict:
-    """Ранжированные позиции-кандидаты для каждого разговорного названия работы."""
-    return await call_tool("find_positions", {"queries": queries, "unit": unit, "limit": limit})
-
-
-@server.tool()
-async def get_position(position_id: int) -> dict:
-    """Одна позиция с плановым, выполненным и оставшимся объёмом."""
-    return await call_tool("get_position", {"position_id": position_id})
-
-
-@server.tool()
-async def get_remaining(
-    queries: list[str] | None = None, position_id: int | None = None, position_ids: list[int] | None = None
-) -> dict:
-    """Остаток объёма (план минус выполнено) для названных работ или позиций."""
-    return await call_tool(
-        "get_remaining", {"queries": queries, "position_id": position_id, "position_ids": position_ids}
-    )
-
-
-@server.tool()
-async def get_entries(day: str) -> dict:
-    """Что уже записано за день (дата ISO)."""
-    return await call_tool("get_entries", {"day": day})
-
-
-@server.tool()
-async def propose_draft(
-    lines: list[s.DraftLineArg],
-    day: str | None = None,
-    replace: bool = True,
-    skipped: list[s.SkippedArg] | None = None,
-) -> dict:
-    """Сохраняет черновик отчёта для подтверждения прорабом. Никогда не пишет в хранилища.
-
-    ``skipped``: работы из сообщения, которых нет в смете, ``{source_text, reason}``; карточка их показывает.
+    Передавайте сырые значения из сообщения клиента; нормализацию и ``missing_fields`` считает Python.
     """
     return await call_tool(
         "propose_draft",
         {
-            "lines": [ln.model_dump() for ln in lines],
-            "skipped": [x.model_dump() for x in skipped or []],
-            "day": day,
-            "replace": replace,
+            "items": [item.model_dump() for item in items],
+            "contact": contact.model_dump() if contact is not None else None,
         },
     )
 
 
 @server.tool()
-async def ask_clarification(question: str, options: list[s.ClarificationOptionArg], source_text: str = "") -> dict:
-    """Просит прораба выбрать, когда название работы неизвестно или неоднозначно."""
+async def update_draft(expected_version: int, ops: list[s.UpdateDraftOp]) -> dict:
+    """Применяет явные операции к черновику по актуальной версии из ``get_session``.
+
+    Пропуск изделия в операциях его не удаляет; неупомянутые контакты сохраняются.
+    """
     return await call_tool(
-        "ask_clarification",
-        {"question": question, "options": [o.model_dump() for o in options], "source_text": source_text},
+        "update_draft",
+        {"expected_version": expected_version, "ops": [op.model_dump() for op in ops]},
     )
 
 
 @server.tool()
-async def send_report_form() -> dict:
-    """Готовит для прораба образец формы отчёта."""
-    return await call_tool("send_report_form", {})
+async def ask_question(question: str, source_text: str = "") -> dict:
+    """Сохраняет уточняющий вопрос клиенту."""
+    return await call_tool("ask_question", {"question": question, "source_text": source_text})
+
+
+@server.tool()
+async def list_my_orders() -> dict:
+    """Заказы текущего клиента. Владелец берётся из сессии, а не из аргументов."""
+    return await call_tool("list_my_orders", {})
+
+
+@server.tool()
+async def get_my_order(order_id: str) -> dict:
+    """Один заказ текущего клиента по номеру. Чужой и несуществующий номер неотличимы."""
+    return await call_tool("get_my_order", {"order_id": order_id})
+
+
+@server.tool()
+async def send_order_form() -> dict:
+    """Готовит для клиента подсказку с примером формата заявки."""
+    return await call_tool("send_order_form", {})
 
 
 @server.tool()
 async def report_friction(summary: str, details: str | None = None) -> dict:
-    """Оставляет отзыв для разработчика поддержки."""
+    """Оставляет технический отзыв для разработчика поддержки. Без персональных данных."""
     return await call_tool("report_friction", {"summary": summary, "details": details})
 
 

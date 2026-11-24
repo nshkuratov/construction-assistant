@@ -47,3 +47,8 @@ HISTORY_TURNS = __HISTORY_TURNS__
 SNAPSHOT_MAX_AGE_S = __SNAPSHOT_MAX_AGE_S__
 ENABLE_RUN_TELEMETRY = __ENABLE_TELEMETRY__
 MCP_MAX_TOOL_CALLS_PER_RUN = __MAX_CALLS__
+# Чтение своих заказов (list_my_orders/get_my_order) идёт через OrderRepository в процессе MCP,
+# поэтому ему нужны те же настройки бэкенда, что и боту. Секретный ключ не передаётся — только путь.
+SHEETS_BACKEND = __SHEETS_BACKEND__
+GOOGLE_ORDERS_SHEET_ID = __ORDERS_SHEET_ID__
+GOOGLE_SERVICE_ACCOUNT_FILE = __GOOGLE_SA_FILE__

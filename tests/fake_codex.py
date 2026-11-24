@@ -54,7 +54,7 @@ if mode == "normal":
     assert tool("finish_turn", outcome="answer", message="Готово.")["ok"]
     last_message("done")
 elif mode == "no_finish":
-    tool("select_site", site="Школа")
+    tool("send_order_form")
     last_message("Просто текст без вызова finish_turn")
 elif mode == "finish_then_crash":
     tool("finish_turn", outcome="answer", message="Ответ.")
@@ -62,18 +62,18 @@ elif mode == "finish_then_crash":
 elif mode == "hang":
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
     (here / "child.pid").write_text(str(child.pid))
-    tool("select_site", site="Школа")
+    tool("send_order_form")
     time.sleep(600)
 elif mode == "crash":
     (here / "runs").open("a").write("x")
-    tool("select_site", site="Школа")
+    tool("send_order_form")
     sys.exit(2)
 elif mode == "crash_once":
     runs = here / "runs"
     first = not runs.exists()
     runs.open("a").write("x")
     if first:
-        tool("select_site", site="Школа")
+        tool("send_order_form")
         sys.exit(2)
     tool("finish_turn", outcome="answer", message="Со второго раза.")
     last_message("ok")

@@ -1,7 +1,9 @@
-"""Инструменты каталога только для чтения: объекты, даты, поиск кандидатов, остаток объёма, записанные значения.
+"""Легаси-модуль строительного контура: инструменты каталога только для чтения.
 
-Здесь ничего не импортируется из адаптеров Sheets или Bitrix и ничего не пишется в хранилища. Каталог
-берётся из ``<CA_CHAT_DIR>/snapshots/<site_id>.json``, который бот записал до хода.
+С этапа 4 эти инструменты исключены из активного реестра: модуль никто не импортирует в
+рабочем контуре, а ``cli``/``server`` их не регистрируют. Код оставлен до очистки (этап 7),
+потому что строительные обработчики бота ещё работают на старых тестах. Здесь ничего не
+импортируется из адаптеров Sheets или Bitrix и ничего не пишется в хранилища.
 """
 
 import json
@@ -16,7 +18,6 @@ from src.domain.units import units_match
 from src.matching.candidates import Candidate, find_candidates, is_ambiguous
 from src.matching.normalize import normalize_text
 from src.mcp.errors import VALIDATION, ToolError
-from src.mcp.registry import register_tool
 from src.models import CatalogSnapshot, ChatSession, Position, Site
 from src.session.store import SessionStore
 
@@ -187,14 +188,3 @@ def check_unit(position: Position, unit: str) -> None:
             "unit_mismatch",
             f"unit {unit!r} does not fit position {position.id} ({position.name[:40]}), which is in {position.unit!r}",
         )
-
-
-for _name, _handler in {
-    "list_sites": list_sites,
-    "resolve_date": resolve_date,
-    "find_positions": find_positions,
-    "get_position": get_position,
-    "get_remaining": get_remaining,
-    "get_entries": get_entries,
-}.items():
-    register_tool(_name, _handler)

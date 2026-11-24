@@ -38,7 +38,8 @@ def _handle_ping(_args: dict) -> dict:
 register_tool("ping", _handle_ping)
 
 # Блок агрегирующих импортов: каждый модуль-обёртка регистрирует свои инструменты при импорте.
-import src.mcp.wrappers.catalog_tools  # noqa: E402, F401
+# Строительный catalog_tools сюда не входит: его инструменты исключены из активного реестра.
+import src.mcp.wrappers.order_tools  # noqa: E402, F401
 import src.mcp.wrappers.session_tools  # noqa: E402, F401
 
 

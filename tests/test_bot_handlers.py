@@ -1,29 +1,98 @@
 """Тесты обработчиков через ``Application.process_update`` с поддельными апдейтами и записывающим поддельным Bot.
 
 Подменена только сеть Telegram (``FakeBot._post``). Всё остальное настоящее: обработчики, карточка,
-сервисы, ``FakeSheetGateway``, ``FakeCrmSink``, хранилище сессий и сценарный ``FakeEngine``
-(он вызывает настоящие обработчики инструментов MCP).
+сервисы, ``FakeSheetGateway``, ``FakeCrmSink``, хранилище сессий и сценарный ``LegacyReportEngine``
+(строительные MCP-инструменты выведены из активного реестра на этапе 4, поэтому двойник пишет
+черновик отчёта в сессию напрямую; этап 5 заменит этот контур оконным).
 """
 
 import asyncio
 import json
+import re
 from datetime import date
 
 import pytest
 from telegram import Bot, InlineKeyboardMarkup, Update
 from telegram.ext import ApplicationBuilder
 
+from src.bot import handlers as bot_handlers
 from src.bot.app import build_handlers, register
 from src.bot.handlers import BUSY_TEXT, CALLBACK_BUSY, REFUSAL, VOICE_HINT
 from src.config import Config
-from src.engine.fake_engine import FakeEngine
 from src.interfaces.fakes import FakeCrmSink, FakeSheetGateway
-from src.models import EngineOutcome
-from src.session.store import SessionStore
+from src.matching.candidates import find_candidates
+from src.models import Draft, DraftLine, EngineOutcome, UiState
+from src.session.store import SessionStore, new_draft_id
 
 CHAT = 42
 OTHER = 77
 DAY = date(2026, 9, 2)
+
+
+class LegacyReportEngine:
+    """Двойник движка строительного контура: текст отчёта → черновик ``Draft`` в сессии.
+
+    Использует настоящий matching по снимку объекта, но не MCP: строительные инструменты
+    исключены из активного реестра. Живёт до этапа 5, который перепишет обработчики бота.
+    """
+
+    _ITEM = re.compile(r"^(?P<name>.+?)[\s—–-]+(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>[^\d\s,;]+)?$")
+
+    def __init__(self, data_dir: str):
+        self.data_dir = data_dir
+
+    async def handle(self, chat_id: int, text: str) -> EngineOutcome:
+        return await asyncio.to_thread(self._sync, chat_id, text)
+
+    def _sync(self, chat_id: int, text: str) -> EngineOutcome:
+        store = SessionStore(chat_id, self.data_dir)
+        store.begin_turn()
+        outcome = self._script(store, text)
+        store.update_session(lambda s: setattr(s, "turn_outcome", outcome))
+        return outcome
+
+    def _script(self, store: SessionStore, text: str) -> EngineOutcome:
+        session = store.load_session()
+        snapshot = store.read_snapshot(session.site_id) if session.site_id else None
+        lines = []
+        for part in re.split(r"[;,]|\sи\s", text):
+            m = self._ITEM.match(part.strip())
+            if not m or snapshot is None:
+                continue
+            candidates = find_candidates(m["name"], snapshot)
+            if not candidates:
+                continue
+            lines.append(
+                DraftLine(
+                    line_id=len(lines) + 1,
+                    position_id=candidates[0].position.id,
+                    mode="add",
+                    value=float(m["value"].replace(",", ".")),
+                    unit=m["unit"] or "",
+                    source_text=m[0],
+                )
+            )
+        if not lines:
+            return EngineOutcome(outcome="answer", message="Не понял отчёт.")
+        self._store_draft(store, session, lines)
+        return EngineOutcome(outcome="draft", message="Проверьте список и нажмите «Записать».")
+
+    @staticmethod
+    def _store_draft(store: SessionStore, session, lines: list[DraftLine]) -> None:
+        draft = Draft(
+            draft_id=new_draft_id(),
+            version=1,
+            site_id=session.site_id,
+            day=bot_handlers.today_in_tz(),
+            lines=lines,
+        )
+
+        def _save(s):
+            s.draft = draft
+            s.clarification = None
+            s.ui = UiState()
+
+        store.update_session(_save)
 
 
 class FakeBot(Bot):
@@ -140,7 +209,7 @@ async def harness(tmp_path, monkeypatch, sample_grid):
     gateway = FakeSheetGateway(sample_grid, ["Садик", "Школа"])
     crm = FakeCrmSink()
     data_dir = str(tmp_path)
-    engine = FakeEngine(data_dir=data_dir)
+    engine = LegacyReportEngine(data_dir=data_dir)
     handlers = build_handlers(
         engine=engine, gateway=gateway, crm=crm, data_dir=data_dir, allowed_chat_ids=frozenset({CHAT, OTHER})
     )

@@ -1,7 +1,8 @@
 """Пример сообщения из задания через настоящие обработчики: сценарный движок и хранилища в памяти.
 
-Подменены: сеть Telegram (``FakeBot``) и языковая модель (сценарный движок: он вызывает настоящие
-инструменты MCP с одним точным запросом на каждую работу, как плейбук велит движку).
+Подменены: сеть Telegram (``FakeBot``) и языковая модель (сценарный движок: строительные
+MCP-инструменты выведены из активного реестра на этапе 4, поэтому двойник пишет черновик отчёта
+в сессию напрямую с теми же позициями, которые давал поиск).
 """
 
 import re
@@ -11,17 +12,18 @@ from test_bot_handlers import (  # noqa: F401  (harness fixture)
     CHAT,
     DAY,
     Harness,
+    LegacyReportEngine,
     harness,  # noqa: F401
     pick_site,
 )
 
-from src.engine.fake_engine import FakeEngine
+from src.models import DraftLine, EngineOutcome
 
 MESSAGE = (
     "Сегодня проложили медь 6-ку 15 м и 9-ку 15 м, изоляцию на них столько же, кабель 3х2,5 — 56 м, "
     "поставили 10 хомутов под фреон"
 )
-# (запрос для find_positions, значение, строка таблицы ожидаемой позиции)
+# (исходный запрос, значение, строка таблицы ожидаемой позиции)
 ITEMS = [
     ("фреонопровод медный Д6,35", 15, 17),
     ("фреонопровод медный Д9,52", 15, 18),
@@ -32,22 +34,15 @@ ITEMS = [
 ]
 
 
-class ExampleEngine(FakeEngine):
-    def _script(self, text: str) -> None:
-        self._call("get_session")
-        results = self._call("find_positions", queries=[q for q, _, _ in ITEMS])["results"]
+class ExampleEngine(LegacyReportEngine):
+    def _script(self, store, text: str):
+        session = store.load_session()
         lines = [
-            {
-                "mode": "add",
-                "value": value,
-                "unit": "",
-                "source_text": query,
-                "position_id": found["candidates"][0]["position_id"],
-            }
-            for (query, value, _), found in zip(ITEMS, results, strict=True)
+            DraftLine(line_id=i, position_id=row, mode="add", value=value, unit="", source_text=query)
+            for i, (query, value, row) in enumerate(ITEMS, start=1)
         ]
-        self._call("propose_draft", lines=lines, replace=True)
-        self._call("finish_turn", outcome="draft", message="Проверьте список.")
+        self._store_draft(store, session, lines)
+        return EngineOutcome(outcome="draft", message="Проверьте список.")
 
 
 @pytest.fixture

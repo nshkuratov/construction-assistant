@@ -1,7 +1,7 @@
 """Аудит вызовов инструментов: одна строка JSONL на вызов, добавляется в ``Config.RUN_TELEMETRY_LOG``.
 
 Без секретов: ``arg_summary`` берёт только поля из белого списка, не содержащие чувствительных данных;
-для остальных инструментов он даёт ``{}``. Текст прораба и токены в лог не попадают. По возможности:
+для остальных инструментов он даёт ``{}``. Текст клиента и токены в лог не попадают. По возможности:
 неудачная запись теряет событие и не ломает вызов.
 """
 
@@ -19,10 +19,10 @@ def arg_summary(tool: str, args: dict) -> dict:
         return {}
     if tool == "finish_turn":
         return {"outcome": args.get("outcome")}
-    if tool in ("find_positions", "get_remaining") and isinstance(args.get("queries"), list):
-        return {"n_queries": len(args["queries"])}
-    if tool == "propose_draft" and isinstance(args.get("lines"), list):
-        return {"n_lines": len(args["lines"])}
+    if tool == "propose_draft" and isinstance(args.get("items"), list):
+        return {"n_items": len(args["items"])}
+    if tool == "update_draft" and isinstance(args.get("ops"), list):
+        return {"n_ops": len(args["ops"])}
     return {}
 
 

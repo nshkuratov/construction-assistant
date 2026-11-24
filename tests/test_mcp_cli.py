@@ -37,9 +37,9 @@ def test_non_object_json(capsys):
 
 
 def test_bad_args_name_the_field(capsys):
-    _, env = _run(capsys, "select_site", "--json", "{}")
+    _, env = _run(capsys, "get_my_order", "--json", "{}")
     _assert_error(env, "validation")
-    assert "site" in env["error"]["message"]
+    assert "order_id" in env["error"]["message"]
 
 
 def test_unknown_extra_argument_is_rejected(capsys):
@@ -63,7 +63,9 @@ def test_not_implemented_error_keeps_its_type(capsys, monkeypatch):
 
 
 def test_cross_field_validation(capsys):
-    _, env = _run(capsys, "get_remaining", "--json", "{}")
+    _, env = _run(capsys, "update_draft", "--json", '{"expected_version": 1, "ops": [{"op": "nope"}]}')
+    _assert_error(env, "validation")
+    _, env = _run(capsys, "propose_draft", "--json", '{"items": []}')
     _assert_error(env, "validation")
 
 
@@ -73,9 +75,9 @@ def test_success_envelope(capsys):
 
 
 def test_telemetry_line_is_secret_safe(tmp_path):
-    cli.dispatch("find_positions", {"queries": ["медь 6-ка секретный текст"]})
+    cli.dispatch("propose_draft", {"items": [{"source_text": "окно секретный текст"}]})
     line = json.loads(open(Config.RUN_TELEMETRY_LOG, encoding="utf-8").read().splitlines()[-1])
-    assert line["tool"] == "find_positions" and line["args"] == {"n_queries": 1}
+    assert line["tool"] == "propose_draft" and line["args"] == {"n_items": 1}
     assert "секретный" not in json.dumps(line, ensure_ascii=False)
 
 
@@ -89,7 +91,7 @@ async def test_server_envelope_and_circuit_breaker(monkeypatch):
     mcp_server.reset_tool_call_count()
     monkeypatch.setattr(Config, "MCP_MAX_TOOL_CALLS_PER_RUN", 2)
     assert (await mcp_server.call_tool("ping", {}))["ok"] is True
-    _assert_error(await mcp_server.call_tool("select_site", {}), "validation")
+    _assert_error(await mcp_server.call_tool("get_my_order", {}), "validation")
     _assert_error(await mcp_server.call_tool("ping", {}), "circuit_breaker")
     mcp_server.reset_tool_call_count()
 
@@ -118,6 +120,6 @@ def test_every_tool_is_exposed_by_the_server(tool):
 
 
 async def test_fastmcp_level_rejections_use_the_envelope():
-    _assert_error(await mcp_server.server.call_tool("select_site", {}), "validation")
-    _assert_error(await mcp_server.server.call_tool("find_positions", {"queries": "x"}), "validation")
+    _assert_error(await mcp_server.server.call_tool("get_my_order", {}), "validation")
+    _assert_error(await mcp_server.server.call_tool("propose_draft", {"items": "x"}), "validation")
     _assert_error(await mcp_server.server.call_tool("drop_tables", {}), "unknown_tool")

@@ -38,6 +38,11 @@ def render_config(ctx: TurnContext, data_dir: Path) -> str:
         "SNAPSHOT_MAX_AGE_S": _q(Config.SNAPSHOT_MAX_AGE_S),
         "ENABLE_TELEMETRY": _q("true" if Config.ENABLE_RUN_TELEMETRY else "false"),
         "MAX_CALLS": _q(Config.MCP_MAX_TOOL_CALLS_PER_RUN),
+        "SHEETS_BACKEND": _q(Config.SHEETS_BACKEND),
+        "ORDERS_SHEET_ID": _q(Config.GOOGLE_ORDERS_SHEET_ID),
+        "GOOGLE_SA_FILE": _q(
+            Path(Config.GOOGLE_SERVICE_ACCOUNT_FILE).resolve() if Config.GOOGLE_SERVICE_ACCOUNT_FILE else ""
+        ),
     }
     text = TEMPLATE.read_text(encoding="utf-8")
     for key, value in values.items():

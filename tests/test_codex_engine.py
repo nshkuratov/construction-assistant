@@ -22,6 +22,7 @@ def ctx(chat):
 
 def test_rendered_config_is_valid_toml_with_deepseek_and_absolute_mcp_env(ctx, tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "FRICTION_LOG", "logs/friction.jsonl")
+    monkeypatch.setattr(Config, "GOOGLE_SERVICE_ACCOUNT_FILE", "secrets/google_service_account.json")
     cfg = tomllib.loads(render_config(ctx, Path("data")))
     provider = cfg["model_providers"]["deepseek"]
     assert cfg["model_provider"] == "deepseek"
@@ -40,6 +41,10 @@ def test_rendered_config_is_valid_toml_with_deepseek_and_absolute_mcp_env(ctx, t
     assert (Path(env["PYTHONPATH"]) / "src" / "mcp").is_dir()
     assert env["CA_TZ"] == Config.CA_TZ
     assert server["default_tools_approval_mode"] == "approve"
+    # Репозиторий заказов в процессе MCP получает те же настройки бэкенда, что и бот.
+    assert env["SHEETS_BACKEND"] == Config.SHEETS_BACKEND
+    assert env["GOOGLE_ORDERS_SHEET_ID"] == Config.GOOGLE_ORDERS_SHEET_ID
+    assert Path(env["GOOGLE_SERVICE_ACCOUNT_FILE"]).is_absolute()
 
 
 def test_rendered_config_is_least_privilege(ctx):
@@ -82,7 +87,7 @@ async def test_codex_receives_the_expected_flags_and_a_clean_env(chat, tmp_path,
     assert cmd[1:3] == ["exec", "--skip-git-repo-check"]
     assert cmd[cmd.index("-s") + 1] == "read-only"
     assert "--json" in cmd and "-o" in cmd
-    assert "<<<FOREMAN_MESSAGE\nпривет\nFOREMAN_MESSAGE>>>" in cmd[-1]
+    assert "<<<CUSTOMER_MESSAGE\nпривет\nCUSTOMER_MESSAGE>>>" in cmd[-1]
     assert "TELEGRAM_BOT_TOKEN" not in seen["env"]
     assert not Path(seen["cwd"]).exists(), "the run dir must be removed after the run"
 
