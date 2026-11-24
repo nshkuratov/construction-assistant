@@ -8,6 +8,7 @@
 """
 
 import re
+import secrets
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -217,6 +218,15 @@ def parse_items_block(text: str) -> list[OrderItem]:
 def now_in_tz(tz_name: str) -> datetime:
     """Текущее время в настроенном часовом поясе (``CA_TZ``) — дата создания заказа."""
     return datetime.now(ZoneInfo(tz_name))
+
+
+def new_order_id(now: datetime) -> str:
+    """Уникальный номер заказа: дата + случайный суффикс («20261124-A1B2C3»).
+
+    Генерируется до первого обращения к Sheets и служит ключом идемпотентности;
+    пригоден для показа клиенту и поиска менеджером.
+    """
+    return f"{now:%Y%m%d}-{secrets.token_hex(3).upper()}"
 
 
 def _missing_item_fields(index: int, item: OrderItem) -> list[str]:

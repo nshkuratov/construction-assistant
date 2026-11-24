@@ -206,6 +206,15 @@ class Order(_Strict):
     status: OrderStatus = "Новый"
 
 
+class OrderCommitResult(_Strict):
+    """Технический итог сохранения заказа: без имён, телефонов и состава — только номер и статус."""
+
+    draft_id: str
+    ok: bool
+    order_id: str | None = None
+    error: str = ""
+
+
 class ChatSession(_Strict):
     chat_id: int
     site_id: str | None = None
@@ -214,6 +223,7 @@ class ChatSession(_Strict):
     # (берётся из Update.effective_user.id, а не из текста сообщения или ответа модели).
     order_draft: OrderDraft | None = None
     telegram_user_id: int | None = None
+    last_order_commit: OrderCommitResult | None = None
     clarification: Clarification | None = None
     ui: UiState = Field(default_factory=UiState)
     card_message_id: int | None = None

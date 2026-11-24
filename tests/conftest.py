@@ -87,15 +87,17 @@ def _clear_operator_env(monkeypatch, tmp_path):
 def _audit_log_in_tmp(monkeypatch, tmp_path):
     """``CommitService`` по умолчанию пишет аудит в ``logs/commits.jsonl``; тест не должен до него дотянуться."""
     from src.services.commit import CommitService
+    from src.services.order_commit import OrderCommitService
 
-    original = CommitService.__init__
+    for cls in (CommitService, OrderCommitService):
+        original = cls.__init__
 
-    def init(self, *args, **kwargs):
-        if len(args) < 6:
-            kwargs.setdefault("audit_path", str(tmp_path / "commits.jsonl"))
-        original(self, *args, **kwargs)
+        def init(self, *args, _original=original, **kwargs):
+            if len(args) < 6:
+                kwargs.setdefault("audit_path", str(tmp_path / "commits.jsonl"))
+            _original(self, *args, **kwargs)
 
-    monkeypatch.setattr(CommitService, "__init__", init)
+        monkeypatch.setattr(cls, "__init__", init)
 
 
 @pytest.fixture
