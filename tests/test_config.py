@@ -28,6 +28,7 @@ def test_defaults():
     assert (c["SHEETS_BACKEND"], c["CRM_BACKEND"], c["CA_TZ"]) == ("fixture", "fake", "Europe/Moscow")
     assert (c["HISTORY_TURNS"], c["SNAPSHOT_MAX_AGE_S"], c["CARD_PAGE_SIZE"]) == (6, 60, 8)
     assert c["TELEGRAM_ALLOWED_CHAT_IDS"] == ""  # пусто = запретить всем
+    assert (c["GOOGLE_ORDERS_SHEET_ID"], c["MANAGER_CONTACT"]) == ("", "")
 
 
 def test_env_override_and_bad_int_fallback():

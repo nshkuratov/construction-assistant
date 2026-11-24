@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
@@ -121,3 +121,53 @@ def test_crm_failure_modes(crm_sink):
         crm_sink.upsert_entries([_entry()])
     assert len(crm_sink.entries) == 1  # случай 5xx после применения
     assert [c[0] for c in crm_sink.calls] == ["upsert_entries", "upsert_entries"]
+
+
+# --- FakeOrderRepository ---
+
+
+def _order(order_id="A-0001", uid=1):
+    from src.models import Order, OrderItem
+
+    return Order(
+        order_id=order_id,
+        created_at=datetime(2026, 11, 24, 12, 0),
+        telegram_user_id=uid,
+        customer_name="Анна",
+        phone="+375 (29) 000-00-21",
+        items=[OrderItem(item_id="i1", product_type="Окно", width_mm=500, height_mm=500, quantity=1)],
+    )
+
+
+def test_order_repo_failure_before_apply_keeps_store_empty():
+    from src.interfaces.fakes import FakeOrderRepository
+
+    repo = FakeOrderRepository()
+    repo.fail("create_order", times=1)
+    with pytest.raises(SheetsError):
+        repo.create_order(_order())
+    assert repo.orders == []  # сбой до применения ничего не записал
+
+
+def test_order_repo_failure_after_apply_then_idempotent_retry():
+    from src.interfaces.fakes import FakeOrderRepository
+
+    repo = FakeOrderRepository()
+    repo.fail("create_order", times=1, after_apply=True)
+    with pytest.raises(SheetsError):
+        repo.create_order(_order())
+    assert len(repo.orders) == 1  # случай 5xx после фактической записи
+    again = repo.create_order(_order())  # повтор находит существующий номер
+    assert again.order_id == "A-0001" and len(repo.orders) == 1
+
+
+def test_order_repo_call_log_and_isolation():
+    from src.interfaces.fakes import FakeOrderRepository
+
+    repo = FakeOrderRepository()
+    repo.ensure_ready()
+    repo.create_order(_order(order_id="A-1", uid=1))
+    repo.create_order(_order(order_id="A-2", uid=2))
+    assert [o.order_id for o in repo.list_orders(1)] == ["A-1"]
+    assert repo.get_order("A-2", 1) is None
+    assert [c[0] for c in repo.calls] == ["ensure_ready", "create_order", "create_order", "list_orders", "get_order"]

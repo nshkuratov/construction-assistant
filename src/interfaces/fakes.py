@@ -12,7 +12,7 @@ from datetime import date
 
 from src.domain.sheet_layout import cell_at, col_index, parse_grid, plan_date_column
 from src.interfaces.errors import CrmError, SheetsError
-from src.models import CatalogSnapshot, CellWrite, CrmEntry, CrmSite
+from src.models import CatalogSnapshot, CellWrite, CrmEntry, CrmSite, Order
 
 
 class _Failures:
@@ -160,3 +160,53 @@ class FakeCrmSink:
         if late_failure:
             self._failures.after("delete_entries")
 
+
+
+class FakeOrderRepository:
+    """``OrderRepository`` в памяти — фейк и одновременно fixture-бэкенд офлайн-разработки.
+
+    Тот же контракт, что у ``GoogleOrderRepository``: идемпотентное создание по ``order_id``,
+    фильтрация чтений по ``telegram_user_id``, чужой и несуществующий номер неотличимы.
+    """
+
+    def __init__(self, orders: list[Order] | None = None):
+        self.orders: list[Order] = copy.deepcopy(orders) if orders else []
+        self.ready = False
+        self.calls: list[tuple[str, tuple]] = []
+        self._failures = _Failures(SheetsError)
+
+    def fail(self, method: str, times: int = 1, after_apply: bool = False) -> None:
+        self._failures.set(method, times, after_apply)
+
+    def ensure_ready(self) -> None:
+        self.calls.append(("ensure_ready", ()))
+        self._failures.before("ensure_ready")
+        self.ready = True
+
+    def create_order(self, order: Order) -> Order:
+        self.calls.append(("create_order", (order,)))
+        late_failure = self._failures.before("create_order")
+        existing = next((o for o in self.orders if o.order_id == order.order_id), None)
+        if existing is None:
+            self.orders.append(copy.deepcopy(order))
+            existing = self.orders[-1]
+        if late_failure:
+            self._failures.after("create_order")
+        return copy.deepcopy(existing)
+
+    def list_orders(self, telegram_user_id: int) -> list[Order]:
+        self.calls.append(("list_orders", (telegram_user_id,)))
+        self._failures.before("list_orders")
+        return [copy.deepcopy(o) for o in self.orders if o.telegram_user_id == telegram_user_id]
+
+    def get_order(self, order_id: str, telegram_user_id: int) -> Order | None:
+        self.calls.append(("get_order", (order_id, telegram_user_id)))
+        self._failures.before("get_order")
+        found = next(
+            (o for o in self.orders if o.order_id == order_id and o.telegram_user_id == telegram_user_id), None
+        )
+        return copy.deepcopy(found) if found is not None else None
+
+    def get_status(self, order_id: str, telegram_user_id: int) -> str | None:
+        order = self.get_order(order_id, telegram_user_id)
+        return order.status if order is not None else None

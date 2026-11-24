@@ -213,3 +213,50 @@ def test_task_example_two_normalizes_to_exact_values():
     assert normalize_quantity("одна") == 1
     assert normalize_phone("80290000022") == "+375 (29) 000-00-22"
     assert normalize_name("анна") == "Анна"
+
+
+# --- Обратный разбор состава и часовой пояс ---
+
+
+def test_items_block_round_trips_complete_items():
+    from src.domain.orders import parse_items_block
+
+    items = [
+        make_item(item_id="i1", product_type="Окно", width_mm=500, height_mm=500, quantity=2),
+        make_item(item_id="i2", product_type="Дверь балконная", width_mm=1000, height_mm=2000, quantity=1),
+    ]
+    restored = parse_items_block(format_items_block(items))
+    assert restored == items
+
+
+def test_items_block_round_trips_missing_parts_as_none():
+    from src.domain.orders import parse_items_block
+
+    items = [
+        make_item(item_id="i1"),  # всё не указано
+        make_item(item_id="i2", product_type="Окно", width_mm=500),  # только ширина
+        make_item(item_id="i3", height_mm=2000, quantity=3),  # без типа, только высота
+    ]
+    restored = parse_items_block(format_items_block(items))
+    assert restored == items
+    assert restored[0].product_type is None and restored[0].quantity is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "мусор без формата", "1. Окно — непонятный размер — 2 шт.", "1. Окно — 500 × 500 мм — много"],
+)
+def test_items_block_rejects_unrecognized_lines(text):
+    from src.domain.orders import parse_items_block
+
+    with pytest.raises(ValueError):
+        parse_items_block(text)
+
+
+def test_now_in_tz_returns_aware_datetime_in_requested_zone():
+    from src.domain.orders import now_in_tz
+
+    now = now_in_tz("Europe/Minsk")
+    assert now.tzinfo is not None
+    assert now.utcoffset() is not None
+    assert now.tzinfo.key == "Europe/Minsk"

@@ -66,6 +66,8 @@ class Config:
     GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "")
     # Одна таблица, по листу на объект.
     GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "")
+    # Отдельная таблица заказов (вкладка «Заказы»); не совпадает с рабочей таблицей строительного бота.
+    GOOGLE_ORDERS_SHEET_ID = os.getenv("GOOGLE_ORDERS_SHEET_ID", "")
     SHEET_FIXTURE_FILE = os.getenv("SHEET_FIXTURE_FILE", "tests/fixtures/sample_grid.json")
     # Имена листов, которые показывает фейковый шлюз.
     FIXTURE_SITES = os.getenv("FIXTURE_SITES", "Садик,Школа")
@@ -75,6 +77,8 @@ class Config:
 
     # --- Runtime ---
     CA_TZ = os.getenv("CA_TZ", "Europe/Moscow")
+    # Контакт менеджера для клиентов (заказ «В работе» и т.п.). Пусто — нейтральная просьба связаться.
+    MANAGER_CONTACT = os.getenv("MANAGER_CONTACT", "")
     CA_DATA_DIR = os.getenv("CA_DATA_DIR", "data")
     # Задаётся на каждый ход движка для процесса MCP. Пусто — у процесса нет чата.
     CA_CHAT_DIR = os.getenv("CA_CHAT_DIR", "")

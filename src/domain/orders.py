@@ -8,8 +8,14 @@
 """
 
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from src.models import CustomerContact, OrderDraft, OrderItem
+
+# Вкладка и порядок столбцов таблицы заказов. Одна строка — один заказ.
+ORDERS_TAB = "Заказы"
+ORDER_HEADERS = ("Номер заказа", "Дата создания", "Telegram ID", "Имя", "Телефон", "Почта", "Заказ", "Статус")
 
 _MM_PER_UNIT = {"мм": 1, "см": 10, "м": 1000}
 
@@ -156,6 +162,61 @@ def format_item(item: OrderItem) -> str:
 def format_items_block(items: list[OrderItem]) -> str:
     """Многострочный состав заказа для ячейки «Заказ»: «1. Окно — 500 × 500 мм — 2 шт.»."""
     return "\n".join(f"{index}. {format_item(item)}" for index, item in enumerate(items, start=1))
+
+
+_BLOCK_LINE = re.compile(r"^\s*\d+\.\s+(?P<product>.+?)\s+—\s+(?P<size>.+?)\s+—\s+(?P<qty>.+?)\s*$")
+_SIZE_FULL = re.compile(r"^(\d+) × (\d+) мм$")
+_SIZE_WIDTH = re.compile(r"^ширина (\d+) мм, высота не указана$")
+_SIZE_HEIGHT = re.compile(r"^высота (\d+) мм, ширина не указана$")
+
+
+def _parse_item_line(line: str, index: int) -> OrderItem:
+    match = _BLOCK_LINE.match(line)
+    if not match:
+        raise ValueError(f"строка состава заказа не распознана: {line!r}")
+    product = match["product"]
+    size, qty = match["size"], match["qty"]
+    width = height = None
+    if (full := _SIZE_FULL.match(size)) is not None:
+        width, height = int(full[1]), int(full[2])
+    elif (w := _SIZE_WIDTH.match(size)) is not None:
+        width = int(w[1])
+    elif (h := _SIZE_HEIGHT.match(size)) is not None:
+        height = int(h[1])
+    elif size != "размер не указан":
+        raise ValueError(f"размер в составе заказа не распознан: {size!r}")
+    if qty == "количество не указано":
+        quantity = None
+    else:
+        q = re.fullmatch(r"(\d+) шт\.", qty)
+        if q is None:
+            raise ValueError(f"количество в составе заказа не распознано: {qty!r}")
+        quantity = int(q[1])
+    return OrderItem(
+        item_id=f"i{index}",
+        product_type=None if product == "Тип не указан" else product,
+        width_mm=width,
+        height_mm=height,
+        quantity=quantity,
+    )
+
+
+def parse_items_block(text: str) -> list[OrderItem]:
+    """Обратное преобразование ячейки «Заказ» в изделия.
+
+    Разбирается ровно тот формат, который пишет ``format_items_block``; нераспознанная
+    строка — ``ValueError``, а не пропуск или догадка. ``item_id`` восстанавливаются
+    по порядку строк (``i1``, ``i2``, …).
+    """
+    lines = [line for line in str(text).splitlines() if line.strip()]
+    if not lines:
+        raise ValueError("состав заказа пуст")
+    return [_parse_item_line(line, index) for index, line in enumerate(lines, start=1)]
+
+
+def now_in_tz(tz_name: str) -> datetime:
+    """Текущее время в настроенном часовом поясе (``CA_TZ``) — дата создания заказа."""
+    return datetime.now(ZoneInfo(tz_name))
 
 
 def _missing_item_fields(index: int, item: OrderItem) -> list[str]:

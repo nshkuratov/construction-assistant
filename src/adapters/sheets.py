@@ -67,6 +67,23 @@ def _translate(exc: Exception) -> SheetsError:
     return SheetsError(f"Ошибка Google Таблиц: {exc}")
 
 
+def call_with_retry[T](attempt: Callable[[], T], sleep: Callable[[float], None] = time.sleep) -> T:
+    """Повторяет ``attempt`` при 429/5xx, остальные ошибки API переводит в ``SheetsError``.
+
+    Попытка должна заново читать всё состояние, от которого зависит, — тогда повтор после
+    потерянного ответа не дублирует уже применённый эффект.
+    """
+    for n in range(MAX_RETRIES + 1):
+        try:
+            return attempt()
+        except APIError as exc:
+            if not _retryable(exc) or n == MAX_RETRIES:
+                raise _translate(exc) from exc
+            logger.warning("Sheets call failed with %s; retry %d", _status(exc), n + 1)
+            sleep(_BACKOFF_BASE_S * 2**n)
+    raise AssertionError("unreachable")
+
+
 class GoogleSheetGateway:
     def __init__(self, spreadsheet: Any, sleep: Callable[[float], None] = time.sleep):
         self._ss = spreadsheet
@@ -76,15 +93,7 @@ class GoogleSheetGateway:
 
     def _with_retry(self, attempt: Callable[[], T]) -> T:
         """Повторяет ``attempt`` при 429/5xx. Попытка должна заново читать всё состояние, от которого зависит."""
-        for n in range(MAX_RETRIES + 1):
-            try:
-                return attempt()
-            except APIError as exc:
-                if not _retryable(exc) or n == MAX_RETRIES:
-                    raise _translate(exc) from exc
-                logger.warning("Sheets call failed with %s; retry %d", _status(exc), n + 1)
-                self._sleep(_BACKOFF_BASE_S * 2**n)
-        raise AssertionError("unreachable")
+        return call_with_retry(attempt, self._sleep)
 
     def _refresh_gids(self) -> None:
         meta = self._ss.fetch_sheet_metadata()
