@@ -1,4 +1,8 @@
-"""Собирает Telegram ``Application`` из ``Config``, фабрик и движка."""
+"""Собирает Telegram ``Application`` из ``Config``, фабрик и движка.
+
+Активный контур — оконные заказы: движок, репозиторий заказов и сервис подтверждённой записи.
+Строительные объекты, снимки каталога, CRM и старый ``CommitService`` в сборку не входят.
+"""
 
 import asyncio
 import logging
@@ -8,19 +12,15 @@ from pathlib import Path
 
 from telegram.ext import Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
-from src.adapters.factory_crm import make_crm_sink
-from src.adapters.factory_sheets import make_sheet_gateway
+from src.adapters.factory_orders import make_order_repository
 from src.bot.auth import allowed_chat_ids_from_env
 from src.bot.handlers import BotHandlers
 from src.config import Config
 from src.engine import make_engine
-from src.interfaces.crm import CrmSink
 from src.interfaces.engine import Engine
-from src.interfaces.sheets import SheetGateway
-from src.services.commit import CommitService
+from src.interfaces.orders import OrderRepository
 from src.services.locks import Locks
-from src.services.sites import LiveSiteDirectory
-from src.services.snapshots import SnapshotService
+from src.services.order_commit import OrderCommitService
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ def check_startup() -> str | None:
     binary = (shlex.split(Config.CODEX_COMMAND) or [""])[0]
     if not shutil.which(binary):
         logger.warning(
-            "Engine program %r not found. The bot starts, but every report ends in an error. "
+            "Engine program %r not found. The bot starts, but every request ends in an error. "
             "Install it, or set CODEX_COMMAND (see README).",
             binary,
         )
@@ -58,23 +58,17 @@ async def _heartbeat_loop(path: Path) -> None:
 
 def build_handlers(
     engine: Engine | None = None,
-    gateway: SheetGateway | None = None,
-    crm: CrmSink | None = None,
+    orders: OrderRepository | None = None,
     data_dir: str | None = None,
     allowed_chat_ids: frozenset[int] | None = None,
 ) -> BotHandlers:
-    gateway = gateway or make_sheet_gateway()
-    crm = crm or make_crm_sink()
-    directory = LiveSiteDirectory(gateway, crm)
+    orders = orders or make_order_repository()
     locks = Locks()
     support = Config.SUPPORT_CHAT_ID.strip()
     return BotHandlers(
         engine=engine or make_engine(),
-        gateway=gateway,
-        crm=crm,
-        directory=directory,
-        snapshots=SnapshotService(gateway, directory, data_dir),
-        commit=CommitService(gateway, crm, directory, locks, data_dir),
+        orders=orders,
+        commit=OrderCommitService(orders, locks, data_dir),
         locks=locks,
         allowed_chat_ids=allowed_chat_ids if allowed_chat_ids is not None else allowed_chat_ids_from_env(),
         support_chat_id=int(support) if support.lstrip("-").isdigit() else None,
@@ -85,10 +79,8 @@ def build_handlers(
 def register(application: Application, handlers: BotHandlers) -> None:
     application.add_handler(CommandHandler("start", handlers.cmd_start))
     application.add_handler(CommandHandler("help", handlers.cmd_help))
-    application.add_handler(CommandHandler("today", handlers.cmd_today))
-    application.add_handler(CommandHandler("day", handlers.cmd_day))
-    application.add_handler(CommandHandler("site", handlers.cmd_site))
-    application.add_handler(CommandHandler("sheet", handlers.cmd_sheet))
+    application.add_handler(CommandHandler("new", handlers.cmd_new))
+    application.add_handler(CommandHandler("orders", handlers.cmd_orders))
     application.add_handler(CallbackQueryHandler(handlers.on_callback))
     media = filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE | filters.VIDEO
     application.add_handler(MessageHandler(media, handlers.on_media))

@@ -44,6 +44,7 @@ _UPDATE_DIM = re.compile(
     r"(?P<value>\d+(?:[.,]\d+)?(?:\s*(?:мм|см|м))?)",
     re.IGNORECASE,
 )
+_SIZE_ONLY = re.compile(rf"^\s*{_SIZE}\s*$", re.IGNORECASE)
 _REMOVE = re.compile(r"удали(?:ть)?\s+(?P<num>первое|второе|третье|четв[её]ртое)", re.IGNORECASE)
 _ORDINALS = {
     "первого": 1,
@@ -178,7 +179,12 @@ class FakeEngine:
 
     def _maybe_update(self, text: str, draft: dict) -> bool:
         ops = []
-        if m := _UPDATE_DIM.search(text):
+        if _SIZE_ONLY.match(text):
+            # Ответ размерами на вопрос о них: дополняем первое изделие без размеров.
+            items = draft.get("items") or []
+            target = next((n for n, it in enumerate(items, 1) if it.get("width_mm") is None), 1)
+            ops.append({"op": "set_item_fields", "ref": {"number": target}, **_size_fields(text.strip())})
+        elif m := _UPDATE_DIM.search(text):
             field = "width" if m["dim"].lower() == "ширина" else "height"
             ops.append(
                 {"op": "set_item_fields", "ref": {"number": _ORDINALS[m["num"].lower()]}, field: m["value"].strip()}

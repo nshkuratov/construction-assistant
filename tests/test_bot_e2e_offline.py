@@ -1,72 +1,67 @@
-"""Пример сообщения из задания через настоящие обработчики: сценарный движок и хранилища в памяти.
-
-Подменены: сеть Telegram (``FakeBot``) и языковая модель (сценарный движок: строительные
-MCP-инструменты выведены из активного реестра на этапе 4, поэтому двойник пишет черновик отчёта
-в сессию напрямую с теми же позициями, которые давал поиск).
+"""Сквозной офлайн-прогон через настоящие обработчики: неполная заявка → вопросы → черновик →
+правки → сохранение → «Мои заказы». Подменены только сеть Telegram (``FakeBot``) и языковая
+модель (``FakeEngine`` вызывает настоящие MCP-инструменты нового контракта).
 """
 
-import re
-
 import pytest
-from test_bot_handlers import (  # noqa: F401  (harness fixture)
-    CHAT,
-    DAY,
-    Harness,
-    LegacyReportEngine,
-    harness,  # noqa: F401
-    pick_site,
-)
-
-from src.models import DraftLine, EngineOutcome
-
-MESSAGE = (
-    "Сегодня проложили медь 6-ку 15 м и 9-ку 15 м, изоляцию на них столько же, кабель 3х2,5 — 56 м, "
-    "поставили 10 хомутов под фреон"
-)
-# (исходный запрос, значение, строка таблицы ожидаемой позиции)
-ITEMS = [
-    ("фреонопровод медный Д6,35", 15, 17),
-    ("фреонопровод медный Д9,52", 15, 18),
-    ("трубка теплоизоляционная Д6,35", 15, 20),
-    ("трубка теплоизоляционная Д9,52", 15, 21),
-    ("кабель силовой 3х2,5", 56, 55),
-    ("хомут для крепления фреонопровода", 10, 44),
-]
-
-
-class ExampleEngine(LegacyReportEngine):
-    def _script(self, store, text: str):
-        session = store.load_session()
-        lines = [
-            DraftLine(line_id=i, position_id=row, mode="add", value=value, unit="", source_text=query)
-            for i, (query, value, row) in enumerate(ITEMS, start=1)
-        ]
-        self._store_draft(store, session, lines)
-        return EngineOutcome(outcome="draft", message="Проверьте список.")
+from test_bot_handlers import CHAT, Harness, harness  # noqa: F401
 
 
 @pytest.fixture
-def example(harness):  # noqa: F811
-    harness.handlers.engine = ExampleEngine(data_dir=harness.data_dir)
+def h(harness):  # noqa: F811
     return harness
 
 
-async def test_example_message_ends_in_the_expected_cells_and_crm_items(example):
-    h = example
-    await pick_site(h)
-    before = {row: h.cell("Садик", row, "T") for _, _, row in ITEMS}
-    await h.text(MESSAGE)
+async def test_incomplete_request_to_saved_order(h: Harness):
+    # 1. Неполная заявка: бот спрашивает размеры, а не контакты.
+    await h.text("Нужно два окна")
+    assert "ширина" in h.last_text()
+    draft = h.store().load_session().order_draft
+    assert len(draft.items) == 1 and draft.items[0].quantity == 2 and draft.items[0].width_mm is None
 
-    card = h.sent()[-1]["text"]
-    assert len(re.findall(r"^\d\. ", card, flags=re.MULTILINE)) == 6
-    assert h.crm.entries == {}
-    assert {row: h.cell("Садик", row, "T") for _, _, row in ITEMS} == before
+    # 2. Размеры дополняют ТОТ ЖЕ черновик; следующий вопрос — об имени и телефоне.
+    await h.text("1000 на 1200")
+    draft = h.store().load_session().order_draft
+    assert (draft.items[0].width_mm, draft.items[0].height_mm) == (1000, 1200)
+    assert "имя" in h.last_text() or "телефон" in h.last_text()
 
-    await h.press(h.card_button("Записать"))
+    # 3. Добавление и исправление изделий текстом.
+    await h.text("добавь дверь балконная 900х2000 — 1 шт")
+    await h.text("у первого окна ширина 1100")
+    draft = h.store().load_session().order_draft
+    assert len(draft.items) == 2
+    assert (draft.items[0].width_mm, draft.items[0].height_mm, draft.items[0].quantity) == (1100, 1200, 2)
+    assert (draft.items[1].product_type, draft.items[1].width_mm) == ("Дверь балконная", 900)
 
-    for _, value, row in ITEMS:
-        assert h.cell("Садик", row, "T") == (before[row] or 0) + value
-    assert len(h.crm.entries) == 6
-    assert {e.day for e in h.crm.entries.values()} == {DAY}
-    assert h.sent()[-1]["text"].startswith("✅ Записано")
-    assert h.store(CHAT).load_session().draft is None
+    # 4. Контакты; почта не блокирует.
+    await h.text("Павел, +375 29 000-00-21")
+    card = h.sent()[-1]
+    assert "Всё заполнено" in card["text"]
+    assert not h.orders.orders, "до подтверждения в таблице нет строки"
+
+    # 5. Сохранение: одна строка, номер заказа, статус «Новый».
+    await h.press(h.card_button("Сохранить заказ"))
+    assert len(h.orders.orders) == 1
+    order = h.orders.orders[0]
+    assert order.telegram_user_id == CHAT and order.status == "Новый"
+    assert f"Заказ № {order.order_id} сохранён" in h.last_text()
+    assert h.store().load_session().order_draft is None
+
+    # 6. «Мои заказы» показывает сохранённый заказ.
+    await h.command("/orders")
+    assert order.order_id in h.last_text() and "Новый" in h.last_text()
+
+
+async def test_full_request_is_ready_immediately(h: Harness):
+    await h.text("Здравствуйте! Нужно окно 1000х1200, 2 шт. Павел, +375 29 000-00-21")
+    card = h.sent()[-1]
+    assert "1. Окно — 1000 × 1200 мм — 2 шт." in card["text"]
+    assert "Всё заполнено" in card["text"]
+    assert "Сохранить заказ" in " ".join(h.buttons(card))
+
+
+async def test_price_question_never_creates_an_order(h: Harness):
+    await h.text("Сколько стоит остеклить балкон?")
+    assert "стоимости" in h.last_text()
+    assert h.store().load_session().order_draft is None
+    assert h.orders.orders == []

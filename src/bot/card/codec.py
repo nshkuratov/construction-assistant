@@ -1,7 +1,8 @@
-"""Кодек callback data. Telegram разрешает 64 байта на кнопку, поэтому каждый аргумент это индекс или число.
+"""Кодек callback data карточки заказа. Telegram разрешает 64 байта на кнопку, поэтому каждый
+аргумент — номер изделия или короткий токен.
 
-Форматы: ``c1:<draft_id>:<version>:<action>[:<arg>]`` (кнопки черновика), ``q1:<turn>:<idx>``
-(вариант уточнения), ``s1:<idx>`` (выбор объекта), ``r1:<kind>`` (кнопки без черновика).
+Форматы: ``c1:<draft_id>:<version>:<action>[:<arg>]`` (кнопки черновика; id и версия нужны для
+проверки устаревания), ``r1:<kind>`` (кнопки без черновика: повтор хода, список заказов).
 """
 
 import re
@@ -11,12 +12,22 @@ MAX_BYTES = 64
 
 DRAFT_ACTIONS = frozenset(
     {
-        "add", "date", "sites", "saved", "ok", "cancel", "back", "del", "edit", "st", "num", "other",
-        "mode", "find", "browse", "d", "dother", "nav", "pos", "cand", "pg",
+        "ok",  # сохранить заказ
+        "cancel",  # отменить черновик
+        "add",  # добавить изделие
+        "edit",  # открыть изделие (arg — номер с 1)
+        "del",  # удалить изделие (arg — номер с 1)
+        "contact",  # открыть контакты
+        "back",  # назад к карточке
+        "ftype",  # ввод типа изделия
+        "fsize",  # ввод размеров изделия
+        "fqty",  # ввод количества
+        "cname",  # ввод имени
+        "cphone",  # ввод телефона
+        "cemail",  # ввод почты
     }
-)  # fmt: skip
-RETRY_KINDS = frozenset({"engine", "crm"})
-OPEN_KINDS = frozenset({"add", "saved", "sites", "back"})
+)
+RETRY_KINDS = frozenset({"engine", "orders"})
 
 _ARG = re.compile(r"^-?\d+(:\d+)?$")
 _TOKEN = re.compile(r"^[0-9a-z]{1,16}$")
@@ -32,7 +43,6 @@ class Action:
     arg: str | None = None
     draft_id: str | None = None  # задаётся для кнопок c1: по нему проверяется устаревание
     version: int | None = None
-    turn: str | None = None  # задаётся для кнопок q1
 
     def int_arg(self) -> int:
         if self.arg is None:
@@ -62,18 +72,8 @@ def encode_card(draft_id: str, version: int, name: str, arg: int | str | None = 
     return _checked(data)
 
 
-def encode_clarification(turn: str, idx: int) -> str:
-    if not _TOKEN.match(turn):
-        raise CallbackError("bad turn id")
-    return _checked(f"q1:{turn}:{idx}")
-
-
-def encode_site(idx: int) -> str:
-    return _checked(f"s1:{idx}")
-
-
 def encode_retry(kind: str) -> str:
-    if kind not in RETRY_KINDS | OPEN_KINDS:
+    if kind not in RETRY_KINDS:
         raise CallbackError(f"unknown kind {kind!r}")
     return _checked(f"r1:{kind}")
 
@@ -82,8 +82,7 @@ def decode(data: str) -> Action:
     """Разбирает callback data в :class:`Action`; на всё остальное поднимает :class:`CallbackError`."""
     _checked(data)
     parts = data.split(":", 4)
-    prefix = parts[0]
-    if prefix == "c1" and len(parts) >= 4:
+    if parts[0] == "c1" and len(parts) >= 4:
         _, draft_id, version, name = parts[:4]
         arg = parts[4] if len(parts) == 5 else None
         if name not in DRAFT_ACTIONS or not _TOKEN.match(draft_id) or not version.isdigit():
@@ -91,13 +90,6 @@ def decode(data: str) -> Action:
         if arg is not None and not _ARG.match(arg):
             raise CallbackError("bad argument")
         return Action(name, arg, draft_id=draft_id, version=int(version))
-    if prefix == "q1" and len(parts) == 3 and _TOKEN.match(parts[1]) and parts[2].isdigit():
-        return Action("clar", parts[2], turn=parts[1])
-    if prefix == "s1" and len(parts) == 2 and parts[1].isdigit():
-        return Action("s1", parts[1])
-    if prefix == "r1" and len(parts) == 2:
-        if parts[1] in RETRY_KINDS:
-            return Action("retry", parts[1])
-        if parts[1] in OPEN_KINDS:
-            return Action(parts[1])
+    if parts[0] == "r1" and len(parts) == 2 and parts[1] in RETRY_KINDS:
+        return Action("retry", parts[1])
     raise CallbackError("unknown callback")

@@ -1,5 +1,13 @@
+import json
+from pathlib import Path
+
 from src.bot.card import browse
-from tests.test_card_actions import S1
+from src.domain.sheet_layout import parse_grid
+
+S1 = parse_grid(
+    json.loads((Path(__file__).parent / "fixtures" / "sample_grid.json").read_text(encoding="utf-8")),
+    site_id="sad",
+)
 
 
 def test_sections_groups_and_positions():

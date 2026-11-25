@@ -123,11 +123,19 @@ class Clarification(_Strict):
 
 
 class UiState(_Strict):
-    view: Literal["card", "line_edit", "add_browse", "add_search", "date_pick", "site_pick", "saved"] = "card"
-    line_id: int | None = None
+    # Старые виды ("line_edit", "add_browse", ...) оставлены, чтобы сессии строительного контура
+    # продолжали загружаться; активная карточка заказа использует "card", "item_edit", "contact_edit".
+    view: Literal[
+        "card", "item_edit", "contact_edit",
+        "line_edit", "add_browse", "add_search", "date_pick", "site_pick", "saved",
+    ] = "card"
+    line_id: int | None = None  # в карточке заказа — номер изделия (с 1)
     browse_path: list[str] = Field(default_factory=list)
     page: int = 0
-    awaiting_input: Literal["number", "search", "date"] | None = None
+    awaiting_input: Literal[
+        "number", "search", "date",
+        "item_type", "item_size", "item_qty", "contact_name", "contact_phone", "contact_email",
+    ] | None = None
 
 
 class EngineOutcome(_Strict):

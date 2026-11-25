@@ -78,8 +78,10 @@ _CONFIG_ENV_VARS = (
 def _clear_operator_env(monkeypatch, tmp_path):
     for name in _CONFIG_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    from src.adapters.factory_orders import reset_order_repository_cache
     from src.config import Config
 
+    reset_order_repository_cache()  # fixture-репозиторий заказов — один на процесс, между тестами чистим
     monkeypatch.setattr(Config, "RUN_TELEMETRY_LOG", str(tmp_path / "telemetry.jsonl"))
 
 

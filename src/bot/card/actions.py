@@ -1,29 +1,30 @@
-"""Конечный автомат карточки. ``apply`` и ``apply_text`` чистые: они возвращают изменённую копию сессии.
+"""Конечный автомат карточки черновика заказа. ``apply`` и ``apply_text`` чистые: возвращают
+изменённую копию сессии, ничего не записывая.
 
-Здесь ничего не пишется в хранилище. «Записать» и «Отмена» возвращаются вызывающему как намерения.
-Поиск, разбор даты и каталог другого объекта вынесены в швы :class:`CardEnv`, поэтому пакет не
-зависит от инструментов сопоставления и от загрузчика объектов.
+«Сохранить» и «Отмена» возвращаются вызывающему как намерения: запись выполняет только
+``OrderCommitService`` после явного подтверждения. Готовность черновика вычисляет Python
+(``draft_ready``), кнопке не доверяем — сервис перепроверяет её сам. Все значения вводятся
+простыми полями и нормализуются функциями ``src/domain/orders.py``; непонятный ввод оставляет
+поле прежним и показывает подсказку, а не догадку.
 """
 
-import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from datetime import date, timedelta
+from dataclasses import dataclass
 
-from src.bot.card import browse
 from src.bot.card.codec import Action
-from src.domain.units import units_match
-from src.matching.normalize import catalog_vocab, parse_query
-from src.models import CatalogSnapshot, ChatSession, ClarificationOption, Draft, DraftLine, Position, Site, UiState
-from src.session.store import new_draft_id
+from src.domain.orders import (
+    draft_ready,
+    missing_fields,
+    normalize_name,
+    normalize_phone,
+    normalize_quantity,
+    parse_size_pair,
+)
+from src.models import ChatSession, OrderDraft, OrderItem, UiState
 
-TEXT_ESCAPE_LEN = 40
-MAX_VOLUME = 10_000_000
-_NUMBER = re.compile(r"^\d+([.,]\d+)?$")
-
-SearchFn = Callable[[CatalogSnapshot, str], list[int]]  # id позиций, лучшие первыми
-ParseDateFn = Callable[[str], date | None]
-LoadSnapshotFn = Callable[[str], CatalogSnapshot | None]
+MAX_TYPE_LEN = 60
+MAX_EMAIL_LEN = 60
+MAX_ITEMS = 20  # больше изделий в одном заказе не добавляем кнопкой; текстом — без ограничений
 
 
 @dataclass(frozen=True)
@@ -38,30 +39,16 @@ class CancelIntent:
 
 
 @dataclass(frozen=True)
-class EngineIntent:
-    text: str  # прораб выбрал «Другое»: вызывающий отправляет это движку
-
-
-@dataclass(frozen=True)
 class RetryIntent:
-    kind: str  # "engine" | "crm"
-
-
-@dataclass
-class CardEnv:
-    sites: list[Site] = field(default_factory=list)  # список, по индексам которого работают кнопки s1
-    today: date = field(default_factory=date.today)
-    search: SearchFn | None = None
-    parse_date: ParseDateFn | None = None
-    load_snapshot: LoadSnapshotFn | None = None
+    kind: str  # "engine" | "orders"
 
 
 @dataclass
 class ApplyResult:
     session: ChatSession
     stale: bool = False  # нажатие относится к старой карточке: ничего не изменилось, перерисовать
-    intent: CommitIntent | CancelIntent | EngineIntent | RetryIntent | None = None
-    notice: str | None = None  # короткое сообщение для прораба
+    intent: CommitIntent | CancelIntent | RetryIntent | None = None
+    notice: str | None = None  # короткое сообщение для клиента
     unparsed_text: str | None = None  # текст уходит движку как обычное сообщение
 
 
@@ -72,470 +59,203 @@ class _Out:
     bump: bool = True
 
 
-def position_map(snapshot: CatalogSnapshot) -> dict[int, Position]:
-    return {p.id: p for p in snapshot.positions}
+def _item(draft: OrderDraft, number: int | None) -> OrderItem | None:
+    if number is None or not 1 <= number <= len(draft.items):
+        return None
+    return draft.items[number - 1]
 
 
-def line_state(line: DraftLine, snapshot: CatalogSnapshot) -> str:
-    """``"unresolved"`` (есть кандидаты), ``"missing"`` (на этом объекте нет позиции) или ``"ok"``."""
-    if line.candidates:
-        return "unresolved"
-    if line.position_id is None or line.position_id not in position_map(snapshot):
-        return "missing"
-    return "ok"
+def _next_item_id(draft: OrderDraft) -> str:
+    numbers = [int(it.item_id[1:]) for it in draft.items if it.item_id.startswith("i") and it.item_id[1:].isdigit()]
+    return f"i{max(numbers, default=0) + 1}"
 
 
-def commit_block(draft: Draft, snapshot: CatalogSnapshot) -> str | None:
-    """Почему «Записать» заблокировано, либо ``None``."""
-    if not draft.lines:
-        return "В отчёте нет строк."
-    states = {line_state(line, snapshot) for line in draft.lines}
-    if "unresolved" in states:
-        return "Выберите позицию в строках с вопросом."
-    if "missing" in states:
-        return "Удалите строки, которых нет на этом объекте."
-    return None
-
-
-def _norm_name(name: str) -> str:
-    return " ".join(name.casefold().split())
-
-
-def _next_line_id(draft: Draft) -> int:
-    return max((line.line_id for line in draft.lines), default=0) + 1
-
-
-def _line(draft: Draft, line_id: int | None) -> DraftLine | None:
-    return next((x for x in draft.lines if x.line_id == line_id), None)
-
-
-def _new_draft(session: ChatSession, day: date) -> Draft:
-    return Draft(draft_id=new_draft_id(), site_id=session.site_id or "", day=day)
-
-
-def saved_lines(snapshot: CatalogSnapshot, day: date) -> list[DraftLine]:
-    key = day.isoformat()
-    return [
-        DraftLine(line_id=i, position_id=p.id, mode="set", value=p.values[key], unit=p.unit, source_text=p.name)
-        for i, p in enumerate((p for p in snapshot.positions if p.values.get(key, 0) > 0), start=1)
-    ]
-
-
-def _reset_ui(s: ChatSession, view: str = "card") -> None:
-    s.ui = UiState(view=view)
-
-
-def _ensure_draft(s: ChatSession, env: CardEnv) -> Draft:
-    if s.draft is None:
-        s.draft = _new_draft(s, env.today)
-    return s.draft
-
-
-def _add_line(s: ChatSession, draft: Draft, pos: Position) -> None:
-    existing = next((x for x in draft.lines if x.position_id == pos.id), None)
-    if existing is None:
-        existing = DraftLine(
-            line_id=_next_line_id(draft),
-            position_id=pos.id,
-            mode="set" if draft.kind == "edit_saved" else "add",
-            value=1.0,
-            unit=pos.unit,
-            source_text=pos.name,
-        )
-        draft.lines.append(existing)
-    s.ui = UiState(view="line_edit", line_id=existing.line_id, awaiting_input="number")
-
-
-def _set_value(draft: Draft, line: DraftLine, value: float) -> bool:
-    """Задаёт значение строки; ``True``, если строку убрали из черновика."""
-    if value <= 0:
-        if line.mode == "add":
-            draft.lines.remove(line)
-            return True
-        line.mode, line.value = "clear", None
-        return False
-    if line.mode == "clear":
-        line.mode = "set"
-    line.value = round(value, 6)
-    return False
+def _reset_ui(s: ChatSession, view: str = "card", line_id: int | None = None) -> None:
+    s.ui = UiState(view=view, line_id=line_id)
 
 
 # --- handlers -------------------------------------------------------------------------------------
 
 
-def _h_add(s, a, snap, env):
-    if not s.site_id:
-        _reset_ui(s, "site_pick")
-        return _Out(notice="Сначала выберите объект.")
-    _ensure_draft(s, env)
-    s.ui = UiState(view="add_browse")
+def _h_ok(s, a):
+    if not draft_ready(s.order_draft):
+        missing = ", ".join(missing_fields(s.order_draft))
+        return _Out(notice=f"Заказ пока неполный. Не хватает: {missing}.", bump=False)
+    return _Out(intent=CommitIntent(s.order_draft.draft_id, s.order_draft.version), bump=False)
+
+
+def _h_cancel(s, a):
+    return _Out(intent=CancelIntent(s.order_draft.draft_id), bump=False)
+
+
+def _h_back(s, a):
+    _reset_ui(s)
+    return _Out(bump=False)
+
+
+def _h_add(s, a):
+    draft = s.order_draft
+    if len(draft.items) >= MAX_ITEMS:
+        return _Out(
+            notice=f"В одном заказе не больше {MAX_ITEMS} изделий. Лишнее оформите следующим заказом.", bump=False
+        )
+    draft.items.append(OrderItem(item_id=_next_item_id(draft)))
+    s.ui = UiState(view="item_edit", line_id=len(draft.items))
     return _Out()
 
 
-def _h_browse(s, a, snap, env):
-    s.ui = UiState(view="add_browse", line_id=s.ui.line_id)
-    return _Out()
+def _h_edit(s, a):
+    number = a.int_arg()
+    if _item(s.order_draft, number) is None:
+        return _Out(bump=False)
+    s.ui = UiState(view="item_edit", line_id=number)
+    return _Out(bump=False)
 
 
-def _h_find(s, a, snap, env):
-    s.ui = UiState(view="add_search", line_id=s.ui.line_id, awaiting_input="search")
-    return _Out()
-
-
-def _h_other(s, a, snap, env):
-    line_id = a.int_arg() if a.arg is not None else s.ui.line_id
-    s.ui = UiState(view="add_search", line_id=line_id, awaiting_input="search")
-    return _Out()
-
-
-def _h_date(s, a, snap, env):
-    _reset_ui(s, "date_pick")
-    return _Out()
-
-
-def _h_sites(s, a, snap, env):
-    _reset_ui(s, "site_pick")
-    return _Out()
-
-
-def _h_saved(s, a, snap, env):
-    if not s.site_id:
-        _reset_ui(s, "site_pick")
-        return _Out(notice="Сначала выберите объект.")
-    if s.draft is not None and s.draft.kind == "new" and s.draft.lines:
-        return _Out(notice="Сначала запишите или отмените отчёт.", bump=False)
-    day, source = (s.draft.day, s.draft.day_source) if s.draft else (env.today, "default")
-    s.draft = Draft(
-        draft_id=new_draft_id(), site_id=s.site_id, day=day, day_source=source, kind="edit_saved",
-        lines=saved_lines(snap, day),
-    )  # fmt: skip
+def _h_del(s, a):
+    number = a.int_arg()
+    if _item(s.order_draft, number) is None:
+        return _Out(bump=False)
+    s.order_draft.items.pop(number - 1)
     _reset_ui(s)
     return _Out()
 
 
-def _h_ok(s, a, snap, env):
-    why = commit_block(s.draft, snap)
-    if why:
-        return _Out(notice=why, bump=False)
-    return _Out(intent=CommitIntent(s.draft.draft_id, s.draft.version), bump=False)
+def _h_contact(s, a):
+    s.ui = UiState(view="contact_edit")
+    return _Out(bump=False)
 
 
-def _h_cancel(s, a, snap, env):
-    return _Out(intent=CancelIntent(s.draft.draft_id), bump=False)
-
-
-def _h_back(s, a, snap, env):
-    ui = s.ui
-    if ui.view == "line_edit":
-        _reset_ui(s)
-    elif ui.view in ("add_browse", "add_search"):
-        if ui.view == "add_browse" and ui.browse_path:
-            s.ui = UiState(view="add_browse", line_id=ui.line_id, browse_path=ui.browse_path[:-1])
-        elif ui.line_id is not None:
-            s.ui = UiState(view="line_edit", line_id=ui.line_id)
-        else:
-            _reset_ui(s)
-    else:
-        _reset_ui(s)
-    return _Out()
-
-
-def _h_del(s, a, snap, env):
-    line = _line(s.draft, a.int_arg())
-    if line is None:
+def _h_field(s, a):
+    """Кнопки полей: запоминают, какое поле ждёт ввода текстом."""
+    wait = {
+        "ftype": "item_type",
+        "fsize": "item_size",
+        "fqty": "item_qty",
+        "cname": "contact_name",
+        "cphone": "contact_phone",
+        "cemail": "contact_email",
+    }[a.name]
+    if wait.startswith("item_") and _item(s.order_draft, s.ui.line_id) is None:
         return _Out(bump=False)
-    if s.draft.kind == "edit_saved":
-        line.mode, line.value = "clear", None
-    else:
-        s.draft.lines.remove(line)
-    _reset_ui(s)
-    return _Out()
+    s.ui.awaiting_input = wait
+    return _Out(bump=False)
 
 
-def _h_edit(s, a, snap, env):
-    line = _line(s.draft, a.int_arg())
-    if line is None or line_state(line, snap) != "ok":
-        return _Out(bump=False)
-    s.ui = UiState(view="line_edit", line_id=line.line_id)
-    return _Out()
-
-
-def _h_step(s, a, snap, env):
-    line = _line(s.draft, s.ui.line_id)
-    if line is None:
-        return _Out(bump=False)
-    delta = a.int_arg()
-    if line.mode == "clear":
-        if delta <= 0:
-            return _Out(bump=False)
-        removed = _set_value(s.draft, line, float(delta))
-    else:
-        removed = _set_value(s.draft, line, (line.value or 0) + delta)
-    s.ui = UiState() if removed else UiState(view="line_edit", line_id=line.line_id)
-    return _Out()
-
-
-def _h_num(s, a, snap, env):
-    s.ui.awaiting_input = "number"
-    return _Out()
-
-
-def _h_mode(s, a, snap, env):
-    line = _line(s.draft, s.ui.line_id)
-    if line is not None and line.mode in ("add", "set"):
-        line.mode = "set" if line.mode == "add" else "add"
-    return _Out()
-
-
-def _h_day(s, a, snap, env):
-    _set_day(s, snap, env.today - timedelta(days=a.int_arg()))
-    return _Out()
-
-
-def _set_day(s: ChatSession, snap: CatalogSnapshot, day: date) -> None:
-    s.draft.day, s.draft.day_source = day, "user"
-    if s.draft.kind == "edit_saved":
-        s.draft.lines = saved_lines(snap, day)
-    _reset_ui(s)
-
-
-def _h_dother(s, a, snap, env):
-    s.ui = UiState(view="date_pick", awaiting_input="date")
-    return _Out()
-
-
-def _h_nav(s, a, snap, env):
-    path = browse.child_path(snap, s.ui.browse_path, a.int_arg())
-    if path is None:
-        return _Out(bump=False)
-    s.ui = UiState(view="add_browse", line_id=s.ui.line_id, browse_path=path)
-    return _Out()
-
-
-def _h_pos(s, a, snap, env):
-    pos = position_map(snap).get(a.int_arg())
-    if pos is None:
-        return _Out(bump=False)
-    line = _line(s.draft, s.ui.line_id)
-    if line is not None:  # «Другая позиция»: строка остаётся, меняется её позиция
-        line.position_id, line.candidates, line.unit = pos.id, [], pos.unit
-        s.ui = UiState(view="line_edit", line_id=line.line_id)
-    else:
-        _add_line(s, s.draft, pos)
-    return _Out()
-
-
-def _h_cand(s, a, snap, env):
-    try:
-        line_id, pos_id = (int(x) for x in (a.arg or "").split(":"))
-    except ValueError:
-        return _Out(bump=False)
-    line = _line(s.draft, line_id)
-    pos = position_map(snap).get(pos_id)
-    if line is None or pos is None or pos_id not in line.candidates:
-        return _Out(bump=False)
-    line.position_id, line.candidates, line.unit = pos.id, [], pos.unit
-    page = s.ui.page
-    _reset_ui(s)
-    s.ui.page = page
-    return _Out()
-
-
-def _h_page(s, a, snap, env):
-    s.ui.page = max(a.int_arg(), 0)
-    return _Out()
-
-
-def _h_retry(s, a, snap, env):
+def _h_retry(s, a):
     return _Out(intent=RetryIntent(a.arg or ""), bump=False)
 
 
-def _h_site(s, a, snap, env):
-    idx = a.int_arg()
-    if not 0 <= idx < len(env.sites):
-        return _Out(notice="Список объектов изменился, откройте его заново.", bump=False)
-    return _switch_site(s, snap, env, env.sites[idx].site_id)
-
-
-def _switch_site(s: ChatSession, snap: CatalogSnapshot, env: CardEnv, site_id: str) -> _Out:
-    if site_id == s.site_id:
-        _reset_ui(s)
-        return _Out(bump=False)
-    new_snap = None
-    if s.draft is not None:
-        new_snap = env.load_snapshot(site_id) if env.load_snapshot else None
-        if new_snap is None:
-            return _Out(notice="Не удалось загрузить данные объекта, попробуйте ещё раз.", bump=False)
-    s.site_id = site_id
-    if s.draft is not None:
-        s.draft.site_id = site_id
-        if s.draft.kind == "edit_saved":
-            s.draft.lines = saved_lines(new_snap, s.draft.day)
-        else:
-            _rematch(s.draft, snap, new_snap)
-    _reset_ui(s)
-    return _Out()
-
-
-def _rematch(draft: Draft, old: CatalogSnapshot, new: CatalogSnapshot) -> None:
-    old_map = position_map(old)
-
-    def find(pid: int) -> list[int]:
-        src = old_map.get(pid)
-        if src is None:
-            return []
-        return [
-            p.id for p in new.positions if _norm_name(p.name) == _norm_name(src.name) and units_match(p.unit, src.unit)
-        ]
-
-    for line in draft.lines:
-        ids = [pid for old_id in (line.candidates or [line.position_id]) if old_id is not None for pid in find(old_id)]
-        if line.position_id is not None and not line.candidates and line.position_id in old_map:
-            line.source_text = line.source_text or old_map[line.position_id].name
-        line.position_id, line.candidates = None, []
-        if len(ids) == 1:
-            line.position_id = ids[0]
-            line.unit = next(p.unit for p in new.positions if p.id == ids[0])
-        elif ids:
-            line.candidates = ids
-
-
-def _apply_source_quantity(s, draft, pos, source_text, snap) -> None:
-    """Сохраняет количество из сообщения прораба, если оно ясно; иначе редактор строки остаётся открытым."""
-    parsed = parse_query(source_text, catalog_vocab(snap))
-    line = next((x for x in draft.lines if x.position_id == pos.id), None)
-    if line is None or parsed.quantity is None or parsed.quantity <= 0 or not units_match(parsed.unit, pos.unit):
-        return
-    line.value, line.source_text = round(parsed.quantity, 6), source_text
-    _reset_ui(s)
-
-
-def _h_clar(s, a, snap, env):
-    clar = s.clarification
-    if clar is None or s.turn_id != a.turn or not 0 <= a.int_arg() <= len(clar.options):
-        return None  # устарело
-    if a.int_arg() == len(clar.options):  # «Другое»: следующий свободный текст уходит движку
-        s.clarification = None
-        return _Out(notice="Напишите, что вы имели в виду.", bump=False)
-    opt: ClarificationOption = clar.options[a.int_arg()]
-    s.clarification = None
-    if opt.position_id is None and opt.site_id is None and opt.day is None:
-        return _Out(intent=EngineIntent(opt.label), bump=False)
-    out = _Out()
-    if opt.site_id is not None:
-        out = _switch_site(s, snap, env, opt.site_id)
-        if out.notice:
-            s.clarification = clar
-            return out
-    if opt.day is not None and s.draft is not None:
-        _set_day(s, snap, opt.day)
-    if opt.position_id is not None:
-        pos = position_map(snap).get(opt.position_id)
-        if pos is not None:
-            draft = _ensure_draft(s, env)
-            unresolved = next((x for x in draft.lines if opt.position_id in x.candidates), None)
-            if unresolved is not None:
-                unresolved.position_id, unresolved.candidates, unresolved.unit = pos.id, [], pos.unit
-                _reset_ui(s)
-            else:
-                is_new = all(x.position_id != pos.id for x in draft.lines)
-                _add_line(s, draft, pos)
-                if is_new:
-                    _apply_source_quantity(s, draft, pos, clar.source_text, snap)
-    return out
-
-
 _HANDLERS: dict[str, Callable] = {
-    "add": _h_add, "browse": _h_browse, "find": _h_find, "other": _h_other, "date": _h_date,
-    "sites": _h_sites, "saved": _h_saved, "ok": _h_ok, "cancel": _h_cancel, "back": _h_back,
-    "del": _h_del, "edit": _h_edit, "st": _h_step, "num": _h_num, "mode": _h_mode, "d": _h_day,
-    "dother": _h_dother, "nav": _h_nav, "pos": _h_pos, "cand": _h_cand, "pg": _h_page,
-    "retry": _h_retry, "s1": _h_site, "clar": _h_clar,
-}  # fmt: skip
-_NEEDS_DRAFT = frozenset(
-    {
-        "date",
-        "ok",
-        "cancel",
-        "del",
-        "edit",
-        "st",
-        "num",
-        "mode",
-        "d",
-        "dother",
-        "nav",
-        "pos",
-        "cand",
-        "browse",
-        "find",
-        "other",
-    }
-)
+    "ok": _h_ok,
+    "cancel": _h_cancel,
+    "back": _h_back,
+    "add": _h_add,
+    "edit": _h_edit,
+    "del": _h_del,
+    "contact": _h_contact,
+    "ftype": _h_field,
+    "fsize": _h_field,
+    "fqty": _h_field,
+    "cname": _h_field,
+    "cphone": _h_field,
+    "cemail": _h_field,
+    "retry": _h_retry,
+}
 
 
-def apply(session: ChatSession, action: Action, snapshot: CatalogSnapshot, env: CardEnv) -> ApplyResult:
-    """Применяет одно нажатие кнопки. Устаревшее нажатие возвращает сессию без изменений и ``stale=True``."""
+def apply(session: ChatSession, action: Action) -> ApplyResult:
+    """Применяет одно нажатие кнопки. Устаревшее нажатие (другой черновик или версия) возвращает
+    сессию без изменений и ``stale=True``."""
     s = session.model_copy(deep=True)
     if action.draft_id is not None and (
-        s.draft is None or s.draft.draft_id != action.draft_id or s.draft.version != action.version
+        s.order_draft is None
+        or s.order_draft.draft_id != action.draft_id
+        or s.order_draft.version != action.version
     ):
-        return ApplyResult(session, stale=True)
-    if action.name in _NEEDS_DRAFT and s.draft is None:
         return ApplyResult(session, stale=True)
     handler = _HANDLERS.get(action.name)
     if handler is None:
         return ApplyResult(session, stale=True)
-    out = handler(s, action, snapshot, env)
-    if out is None:
+    if action.name != "retry" and s.order_draft is None:
         return ApplyResult(session, stale=True)
-    if out.bump and s.draft is not None:
-        s.draft.version += 1
+    out = handler(s, action)
+    if out.bump and s.order_draft is not None:
+        s.order_draft.version += 1
     return ApplyResult(s, intent=out.intent, notice=out.notice)
 
 
-def parse_number(text: str) -> float | None:
-    text = text.strip()
-    if not _NUMBER.match(text):
+# --- текстовый ввод полей ---------------------------------------------------------------------------
+
+SIZE_HINT = "Не понял размер. Напишите, например: 1000х1200 мм."
+QTY_HINT = "Не понял количество. Напишите целое число, например: 2."
+
+
+def _set_item_field(s: ChatSession, text: str) -> str | None:
+    """Применяет ввод к текущему изделию; возвращает подсказку при ошибке или ``None``."""
+    item = _item(s.order_draft, s.ui.line_id)
+    if item is None:
+        _reset_ui(s)
         return None
-    value = float(text.replace(",", "."))
-    return value if value <= MAX_VOLUME else None
+    wait = s.ui.awaiting_input
+    try:
+        if wait == "item_type":
+            value = " ".join(text.split())[:MAX_TYPE_LEN]
+            if not value:
+                return "Напишите тип изделия, например: окно или дверь балконная."
+            item.product_type = value
+        elif wait == "item_size":
+            if text.lstrip().startswith("-"):
+                return SIZE_HINT
+            width, height = parse_size_pair(text)
+            if width is None:
+                return SIZE_HINT
+            item.width_mm, item.height_mm = width, height
+        elif wait == "item_qty":
+            item.quantity = normalize_quantity(text)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
-def apply_text(session: ChatSession, text: str, snapshot: CatalogSnapshot, env: CardEnv) -> ApplyResult:
-    """Обрабатывает текстовое сообщение, пока карточка ждёт ввода.
+def _set_contact_field(s: ChatSession, text: str) -> str | None:
+    contact = s.order_draft.contact
+    wait = s.ui.awaiting_input
+    if wait == "contact_name":
+        name = normalize_name(text)
+        if name is None:
+            return "Напишите имя, например: Иван."
+        contact.name = name
+    elif wait == "contact_phone":
+        phone = normalize_phone(text)
+        if phone is None or len([c for c in phone if c.isdigit()]) < 7:
+            return "Не понял номер. Напишите, например: +375 29 000-00-21."
+        contact.phone = phone
+    elif wait == "contact_email":
+        email = " ".join(text.split())[:MAX_EMAIL_LEN]
+        if "@" not in email:
+            return "Напишите почту, например: ivan@example.com. Почта необязательна."
+        contact.email = email
+    return None
 
-    Текст, который не разбирается или длиннее 40 символов, снимает ожидание и возвращается как
-    ``unparsed_text`` для движка.
+
+def apply_text(session: ChatSession, text: str) -> ApplyResult:
+    """Обрабатывает текстовое сообщение, пока карточка ждёт ввода поля.
+
+    Без ожидания ввода текст уходит движку (``unparsed_text``). Непонятное значение поля не
+    меняет черновик: клиент получает подсказку с примером и может повторить или нажать «Назад».
     """
     s = session.model_copy(deep=True)
     wait = s.ui.awaiting_input
     text = text.strip()
-
-    def escape() -> ApplyResult:
+    if wait is None or s.order_draft is None:
         s.ui.awaiting_input = None
         return ApplyResult(s, unparsed_text=text)
-
-    if wait is None or s.draft is None or len(text) > TEXT_ESCAPE_LEN:
-        return escape()
-    if wait == "number":
-        value = parse_number(text)
-        line = _line(s.draft, s.ui.line_id)
-        if value is None or line is None:
-            return escape()
-        removed = _set_value(s.draft, line, value)
-        s.ui = UiState() if removed else UiState(view="line_edit", line_id=line.line_id)
-    elif wait == "date":
-        day = env.parse_date(text) if env.parse_date else None
-        if day is None:
-            return escape()
-        _set_day(s, snapshot, day)
-    else:
-        if env.search is None:
-            return escape()
-        ids = env.search(snapshot, text)[: browse.SEARCH_LIMIT]
-        s.ui = UiState(view="add_search", line_id=s.ui.line_id, browse_path=[text, *map(str, ids)])
-        s.draft.version += 1
-        return ApplyResult(s, notice=None if ids else "Ничего не найдено. Попробуйте другое слово.")
-    s.draft.version += 1
+    notice = (
+        _set_item_field(s, text) if wait.startswith("item_") else _set_contact_field(s, text)
+    )
+    if notice is not None:
+        return ApplyResult(s, notice=notice)
+    s.ui.awaiting_input = None
+    s.order_draft.version += 1
     return ApplyResult(s)
