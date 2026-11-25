@@ -44,7 +44,6 @@ FRICTION_LOG = __FRICTION_LOG__
 RUN_TELEMETRY_LOG = __TELEMETRY_LOG__
 CA_TZ = __TZ__
 HISTORY_TURNS = __HISTORY_TURNS__
-SNAPSHOT_MAX_AGE_S = __SNAPSHOT_MAX_AGE_S__
 ENABLE_RUN_TELEMETRY = __ENABLE_TELEMETRY__
 MCP_MAX_TOOL_CALLS_PER_RUN = __MAX_CALLS__
 # Чтение своих заказов (list_my_orders/get_my_order) идёт через OrderRepository в процессе MCP,

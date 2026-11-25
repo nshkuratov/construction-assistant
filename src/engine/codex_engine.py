@@ -35,7 +35,6 @@ def render_config(ctx: TurnContext, data_dir: Path) -> str:
         "TELEMETRY_LOG": _q(Path(Config.RUN_TELEMETRY_LOG).resolve()),
         "TZ": _q(Config.CA_TZ),
         "HISTORY_TURNS": _q(Config.HISTORY_TURNS),
-        "SNAPSHOT_MAX_AGE_S": _q(Config.SNAPSHOT_MAX_AGE_S),
         "ENABLE_TELEMETRY": _q("true" if Config.ENABLE_RUN_TELEMETRY else "false"),
         "MAX_CALLS": _q(Config.MCP_MAX_TOOL_CALLS_PER_RUN),
         "SHEETS_BACKEND": _q(Config.SHEETS_BACKEND),

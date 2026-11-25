@@ -26,7 +26,7 @@ def test_defaults():
     c = _config()
     assert (c["ENGINE_BACKEND"], c["ENGINE_TURN_TIMEOUT_S"], c["ENGINE_RETRIES"]) == ("codex", 180, 1)
     assert (c["SHEETS_BACKEND"], c["CRM_BACKEND"], c["CA_TZ"]) == ("fixture", "fake", "Europe/Moscow")
-    assert (c["HISTORY_TURNS"], c["SNAPSHOT_MAX_AGE_S"], c["CARD_PAGE_SIZE"]) == (6, 60, 8)
+    assert (c["HISTORY_TURNS"], c["SNAPSHOT_MAX_AGE_S"]) == (6, 60)
     assert c["TELEGRAM_ALLOWED_CHAT_IDS"] == ""  # пусто = запретить всем
     assert (c["GOOGLE_ORDERS_SHEET_ID"], c["MANAGER_CONTACT"]) == ("", "")
 

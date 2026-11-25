@@ -64,10 +64,11 @@ class Config:
     # --- Stores ---
     SHEETS_BACKEND = os.getenv("SHEETS_BACKEND", "fixture")  # google | fixture
     GOOGLE_SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "")
+    # Отдельная таблица заказов (вкладка «Заказы») — активный контур.
+    GOOGLE_ORDERS_SHEET_ID = os.getenv("GOOGLE_ORDERS_SHEET_ID", "")
+    # --- Legacy (строительный контур): нужны только старым модулям и их тестам ---
     # Одна таблица, по листу на объект.
     GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "")
-    # Отдельная таблица заказов (вкладка «Заказы»); не совпадает с рабочей таблицей строительного бота.
-    GOOGLE_ORDERS_SHEET_ID = os.getenv("GOOGLE_ORDERS_SHEET_ID", "")
     SHEET_FIXTURE_FILE = os.getenv("SHEET_FIXTURE_FILE", "tests/fixtures/sample_grid.json")
     # Имена листов, которые показывает фейковый шлюз.
     FIXTURE_SITES = os.getenv("FIXTURE_SITES", "Садик,Школа")
@@ -84,9 +85,8 @@ class Config:
     CA_CHAT_DIR = os.getenv("CA_CHAT_DIR", "")
     FRICTION_LOG = os.getenv("FRICTION_LOG", "logs/friction.jsonl")
     HISTORY_TURNS = _env_int("HISTORY_TURNS", 6)
-    # Снимок старше этого возраста перечитывается перед ходом движка.
+    # Legacy (строительный контур): возраст снимка каталога; активному боту не нужен.
     SNAPSHOT_MAX_AGE_S = _env_int("SNAPSHOT_MAX_AGE_S", 60)
-    CARD_PAGE_SIZE = _env_int("CARD_PAGE_SIZE", 8)
     LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
     # --- MCP server / limits ---

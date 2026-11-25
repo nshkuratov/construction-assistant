@@ -1,4 +1,4 @@
-# Бот: Python 3.12 + Node.js 22 (для codex).
+# Оконный бот (заказы окон/дверей): Python 3.12 + Node.js 22 (для codex CLI).
 FROM node:22-slim AS node
 
 FROM python:3.12-slim
