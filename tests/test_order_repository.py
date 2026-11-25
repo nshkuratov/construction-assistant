@@ -280,6 +280,23 @@ def test_unknown_status_is_preserved_and_never_new(repo, ss, caplog):
     assert "Павел" not in warnings[0].message  # без персональных данных
 
 
+def test_manual_status_change_is_visible_on_next_read(repo, ss):
+    repo.ensure_ready()
+    repo.create_order(make_order())
+    assert repo.get_status("A-0001", 42) == "Новый"
+    ss.tabs[ORDERS_TAB][1][7] = "В работе"  # менеджер поменял статус в таблице
+    assert repo.get_status("A-0001", 42) == "В работе"
+    assert repo.list_orders(42)[0].status == "В работе"
+
+
+def test_fake_status_change_is_visible_on_next_read():
+    repo = FakeOrderRepository()
+    repo.create_order(make_order())
+    repo.orders[0].status = "Готов"  # чтение всегда свежее, без перезапуска
+    assert repo.get_status("A-0001", 42) == "Готов"
+    assert repo.list_orders(42)[0].status == "Готов"
+
+
 def test_broken_row_is_a_typed_error_not_empty_list(repo, ss):
     repo.ensure_ready()
     repo.create_order(make_order())

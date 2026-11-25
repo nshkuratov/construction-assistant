@@ -36,6 +36,8 @@ _GREETING = re.compile(r"^(привет|здравствуйте|добрый\s+
 _PRICE = re.compile(r"сколько\s+стоит|цена|поч[её]м", re.IGNORECASE)
 _VAGUE = re.compile(r"как\s+у\s+него|как\s+у\s+неё|так\s+же|то\s+же\s+самое", re.IGNORECASE)
 _MY_ORDERS = re.compile(r"мои\s+заказы|мой\s+заказ|статус\s+заказа", re.IGNORECASE)
+_ORDER_ID = re.compile(r"\d{8}-[0-9A-Za-z]{4,}")
+_MODIFY_WORDS = ("добав", "дозаказ", "измен", "дополн", "убер", "удал")
 _PHONE = re.compile(r"\+?\d[\d\s()\-]{8,}\d")
 _NAME_AFTER_PHONE = re.compile(r"тел\S*\s+\+?[\d\s()\-]+?\s*(?P<name>[а-яё]{2,})\s*$", re.IGNORECASE)
 _NAME_BEFORE_PHONE = re.compile(r"(?P<name>[а-яё]{2,})\s*,\s*\+?\d", re.IGNORECASE)
@@ -142,8 +144,9 @@ class FakeEngine:
             self._call("send_order_form")
             self._call("finish_turn", outcome="form")
             return
-        if _MY_ORDERS.search(low):
-            return self._orders()
+        modify = any(word in low for word in _MODIFY_WORDS)
+        if not modify and (_MY_ORDERS.search(low) or _ORDER_ID.search(text)):
+            return self._orders(text)
         draft = session.get("draft")
         if draft and _VAGUE.search(low):
             # Неоднозначная ссылка без понятного referent: уточняем, а не гадаем.
@@ -201,14 +204,25 @@ class FakeEngine:
         self._finish_by_missing(env)
         return True
 
-    def _orders(self) -> None:
+    def _orders(self, text: str = "") -> None:
+        match = _ORDER_ID.search(text)
         try:
-            orders = self._call("list_my_orders")["orders"]
+            if match:
+                order = self._call("get_my_order", order_id=match[0])["order"]
+                items = "; ".join(
+                    f"{i['product_type'] or 'изделие'} {i['width_mm']}×{i['height_mm']} мм — {i['quantity']} шт."
+                    for i in order["items"]
+                )
+                message = f"Заказ № {order['order_id']} — статус: {order['status']}. Состав: {items}."
+            else:
+                orders = self._call("list_my_orders")["orders"]
+                if not orders:
+                    message = "У вас пока нет заказов."
+                else:
+                    message = "Ваши заказы:\n" + "\n".join(f"№ {o['order_id']} — {o['status']}" for o in orders)
         except RuntimeError:
-            self._call("finish_turn", outcome="answer", message="Заказы сейчас недоступны. Попробуйте позже.")
-            return
-        if not orders:
-            message = "У вас пока нет заказов."
-        else:
-            message = "Ваши заказы:\n" + "\n".join(f"№ {o['order_id']} — {o['status']}" for o in orders)
+            if match:
+                message = "Заказ с таким номером не найден. Проверьте номер по списку «мои заказы»."
+            else:
+                message = "Заказы сейчас недоступны. Попробуйте позже."
         self._call("finish_turn", outcome="answer", message=message)

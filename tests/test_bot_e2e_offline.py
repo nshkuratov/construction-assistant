@@ -65,3 +65,29 @@ async def test_price_question_never_creates_an_order(h: Harness):
     assert "стоимости" in h.last_text()
     assert h.store().load_session().order_draft is None
     assert h.orders.orders == []
+
+
+async def test_reorder_flow_end_to_end(h: Harness):
+    # Первый заказ сохранён.
+    await h.text("Здравствуйте! Нужно окно 1000х1200, 2 шт. Павел, +375 29 000-00-21")
+    await h.press(h.card_button("Сохранить заказ"))
+    first = h.orders.orders[0].model_copy(deep=True)
+
+    # Дозаказ текстом: новый черновик с подтверждением контактов, новый номер, вторая строка.
+    await h.text(f"добавь ещё окно 1000х1000 — 1 шт к заказу {first.order_id}")
+    draft = h.store().load_session().order_draft
+    assert draft is not None and draft.contact.name == "Павел"
+    await h.press(h.card_button("Сохранить заказ"))
+    assert len(h.orders.orders) == 2
+    assert h.orders.orders[0] == first, "первая строка не изменилась"
+    second = h.orders.orders[1]
+    assert second.order_id != first.order_id and second.status == "Новый"
+    assert [(i.width_mm, i.height_mm, i.quantity) for i in second.items] == [(1000, 1000, 1)]
+
+    # Менеджер перевёл первый заказ в работу: дозаказ к нему запрещён, статус виден без перезапуска.
+    h.orders.orders[0].status = "В работе"
+    await h.text(f"добавь ещё окно к заказу {first.order_id}")
+    assert "менеджер" in h.last_text()
+    assert len(h.orders.orders) == 2
+    await h.command("/orders")
+    assert "В работе" in h.last_text()

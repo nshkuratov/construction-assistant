@@ -14,6 +14,7 @@ MCP-инструменты, поэтому бот после хода переч
 
 import asyncio
 import logging
+import re
 
 from telegram import Update
 from telegram.error import TelegramError
@@ -30,18 +31,21 @@ from src.bot.card import (
     apply_text,
     decode,
     encode_card,
+    encode_order,
+    encode_reorder,
     encode_retry,
     render,
 )
 from src.bot.telegram_view import CardMessenger
 from src.config import Config
+from src.domain.orders import format_item
 from src.interfaces.engine import Engine
 from src.interfaces.errors import SheetsError
 from src.interfaces.orders import OrderRepository
-from src.models import ChatSession, EngineOutcome, Order, UiState
+from src.models import ORDER_STATUSES, ChatSession, CustomerContact, EngineOutcome, Order, OrderDraft, UiState
 from src.services.locks import Locks
 from src.services.order_commit import OrderCommitRefused, OrderCommitService
-from src.session.store import SessionStore
+from src.session.store import SessionStore, new_draft_id
 from src.utils.persistence import load_jsonl_tail
 
 logger = logging.getLogger(__name__)
@@ -65,7 +69,8 @@ HELP_TEXT = (
     "/new — начать новый заказ\n"
     "/orders — мои заказы и их статусы\n"
     "/help — эта справка\n\n"
-    "Дополнительные изделия к уже сохранённому заказу оформляются новым заказом."
+    "Дополнительные изделия к сохранённому заказу оформляются дозаказом — новым заказом с новым "
+    "номером, прежний заказ не меняется. Заказ, который уже в работе, меняется только через менеджера."
 )
 NEW_DRAFT_TEXT = (
     "Опишите заказ одним сообщением: какие изделия нужны, размеры и количество, имя и телефон.\n"
@@ -76,20 +81,74 @@ NEW_DRAFT_BUSY_TEXT = (
     "или отмените кнопкой «✖️ Отмена» под карточкой."
 )
 MAX_PLAIN_CHARS = 4000
-MAX_ORDERS_SHOWN = 20
+MAX_ORDERS_SHOWN = 10
 _FRICTION_TAIL = 50
 
+ORDER_NOT_FOUND_TEXT = "Заказ с таким номером не найден. Ваши заказы — по команде /orders."
+ORDERS_ERROR_TEXT = "Не удалось загрузить заказы. Попробуйте позже."
+_ORDER_ID_RE = re.compile(r"\d{8}-[0-9A-Za-z]{4,}")
+# Слова просьбы изменить/дополнить заказ; номер заказа + такое слово — детерминированный путь бота.
+_REORDER_WORDS = ("добав", "дозаказ", "измен", "дополн", "убер", "удал")
 
-def _orders_text(orders: list[Order]) -> str:
+
+def _reorder_target(text: str) -> str | None:
+    """Номер заказа из просьбы изменить/дополнить его; ``None`` для обычных сообщений."""
+    if not any(word in text.lower() for word in _REORDER_WORDS):
+        return None
+    match = _ORDER_ID_RE.search(text)
+    return match[0] if match else None
+
+
+def _brief_items(items) -> str:
+    parts = [f"{item.product_type or 'изделие'} ×{item.quantity or '?'}" for item in items[:3]]
+    if len(items) > 3:
+        parts.append(f"и ещё {len(items) - 3}")
+    return ", ".join(parts)
+
+
+def _orders_view(orders: list[Order]) -> tuple[str, list[list[Button]]]:
     if not orders:
-        return "У вас пока нет заказов."
+        return "У вас пока нет заказов.", []
     lines = ["Ваши заказы:"]
+    rows = []
     for order in orders[:MAX_ORDERS_SHOWN]:
-        lines.append(f"№ {order.order_id} · {order.created_at:%d.%m.%Y} · {order.status}")
+        lines.append(
+            f"№ {order.order_id} · {order.created_at:%d.%m.%Y} · {order.status} — {_brief_items(order.items)}"
+        )
+        rows.append([Button(f"№ {order.order_id} · {order.status}", encode_order(order.order_id))])
     if len(orders) > MAX_ORDERS_SHOWN:
         lines.append(f"… и ещё {len(orders) - MAX_ORDERS_SHOWN}")
-    lines.append("Напишите номер заказа, чтобы узнать подробности.")
-    return "\n".join(lines)
+    return "\n".join(lines), rows
+
+
+def _order_detail_view(order: Order) -> tuple[str, list[list[Button]]]:
+    lines = [
+        f"Заказ № {order.order_id}",
+        f"Дата: {order.created_at:%d.%m.%Y} · Статус: {order.status}",
+        "",
+        *[f"{n}. {format_item(item)}" for n, item in enumerate(order.items, start=1)],
+        "",
+        f"👤 {order.customer_name} · {order.phone}",
+        f"✉️ {order.email or 'не указана'}",
+    ]
+    rows = []
+    if order.status == "Новый":
+        rows.append([Button("🛒 Дозаказать", encode_reorder(order.order_id))])
+    rows.append([Button("⬅️ К списку", encode_retry("orders"))])
+    return "\n".join(lines), rows
+
+
+def _order_refusal_text(order: Order) -> str:
+    """Отказ изменения сохранённого заказа. Пустой MANAGER_CONTACT — нейтральный текст без выдуманных контактов."""
+    contact = Config.MANAGER_CONTACT.strip()
+    manager = f": {contact}" if contact else ""
+    if order.status == "В работе":
+        return f"Заказ № {order.order_id} уже в работе. Изменить его может только менеджер{manager}."
+    if order.status == "Готов":
+        return f"Заказ № {order.order_id} уже готов. Вопросы по нему — к менеджеру{manager}."
+    if order.status == "Отменён":
+        return f"Заказ № {order.order_id} отменён. Новый заказ можно оформить обычным сообщением."
+    return f"Статус заказа № {order.order_id} сейчас уточняется. Изменить его может только менеджер{manager}."
 
 
 class BotHandlers:
@@ -213,9 +272,76 @@ class BotHandlers:
             orders = await asyncio.to_thread(self.orders.list_orders, uid)
         except SheetsError as exc:
             logger.warning("orders list failed: %s", exc)
-            await CardMessenger(bot).plain(chat_id, "Не удалось загрузить заказы. Попробуйте позже.")
+            await CardMessenger(bot).plain(chat_id, ORDERS_ERROR_TEXT)
             return
-        await CardMessenger(bot).plain(chat_id, _orders_text(orders))
+        text, rows = _orders_view(orders)
+        await CardMessenger(bot).plain(chat_id, text, rows)
+
+    async def _read_order(self, bot, chat_id: int, store: SessionStore, order_id: str) -> Order | None:
+        """Свежая запись из репозитория (не из сессии). ``None`` — после сообщения об ошибке
+        или «не найден»; чужой и несуществующий номер неотличимы."""
+        uid = store.load_session().telegram_user_id
+        if uid is None:
+            await CardMessenger(bot).plain(chat_id, "Не удалось определить пользователя. Напишите сообщение ещё раз.")
+            return None
+        try:
+            order = await asyncio.to_thread(self.orders.get_order, order_id, uid)
+        except SheetsError as exc:
+            logger.warning("order read failed: %s", exc)
+            await CardMessenger(bot).plain(chat_id, ORDERS_ERROR_TEXT)
+            return None
+        if order is None:
+            await CardMessenger(bot).plain(chat_id, ORDER_NOT_FOUND_TEXT)
+        return order
+
+    async def _show_order_detail(self, bot, chat_id: int, store: SessionStore, order_id: str) -> None:
+        order = await self._read_order(bot, chat_id, store, order_id)
+        if order is None:
+            return
+        text, rows = _order_detail_view(order)
+        await CardMessenger(bot).plain(chat_id, text, rows)
+
+    async def _start_reorder(
+        self, bot, chat_id: int, store: SessionStore, order_id: str, extra_text: str = ""
+    ) -> None:
+        """Дозаказ: только для статуса «Новый» и только НОВЫМ черновиком. Старая строка в таблице
+        не меняется никогда; изделия молча не копируются; контакты подставляются для подтверждения."""
+        order = await self._read_order(bot, chat_id, store, order_id)
+        if order is None:
+            return
+        if order.status != "Новый":
+            if order.status not in ORDER_STATUSES:
+                logger.warning("order %s has unsupported status %r", order.order_id, order.status)
+            await CardMessenger(bot).plain(chat_id, _order_refusal_text(order))
+            return
+        draft = store.load_session().order_draft
+        if draft is not None and draft.items and draft.status == "pending":
+            await CardMessenger(bot).plain(chat_id, "У вас уже есть черновик — сначала завершите или отмените его.")
+            await self._send_card(bot, chat_id, store)
+            return
+        fresh = OrderDraft(
+            draft_id=new_draft_id(),
+            items=[],
+            contact=CustomerContact(name=order.customer_name, phone=order.phone, email=order.email),
+        )
+
+        def _set(s: ChatSession) -> None:
+            s.order_draft = fresh
+            s.clarification = None
+            s.ui = UiState()
+
+        store.update_session(_set)
+        await CardMessenger(bot).plain(
+            chat_id,
+            f"Черновик нового заказа создан (дозаказ к № {order.order_id}). Прежний заказ не изменится: "
+            "дозаказ сохранится отдельным заказом с новым номером. "
+            "Контакты подставлены из прежнего заказа — проверьте их.",
+        )
+        if extra_text:
+            await self._engine_turn(bot, chat_id, extra_text)
+        else:
+            await self._send_card(bot, chat_id, store)
+            await CardMessenger(bot).plain(chat_id, "Напишите, какие изделия нужны, например: «окно 1000х1200 — 2 шт».")
 
     async def on_media(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await self._guard(update) is None:
@@ -241,6 +367,10 @@ class BotHandlers:
             self._set_owner(store, update.effective_user)
             session = store.load_session()
             if session.ui.awaiting_input is None:
+                order_id = _reorder_target(text)
+                if order_id is not None:
+                    await self._start_reorder(bot, chat_id, store, order_id, extra_text=text)
+                    return
                 await self._engine_turn(bot, chat_id, text)
                 return
             result = apply_text(session, text)
@@ -323,6 +453,12 @@ class BotHandlers:
             await self._on_action(context.bot, chat_id, store, action, message_id)
 
     async def _on_action(self, bot, chat_id: int, store: SessionStore, action, message_id: int | None) -> None:
+        if action.name == "order":  # переходы по заказам — без модели и без изменения черновика
+            await self._show_order_detail(bot, chat_id, store, action.arg)
+            return
+        if action.name == "reorder":
+            await self._start_reorder(bot, chat_id, store, action.arg)
+            return
         session = store.load_session()
         result = apply(session, action)
         if not result.stale:

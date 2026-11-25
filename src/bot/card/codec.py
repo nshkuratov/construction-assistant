@@ -2,7 +2,8 @@
 аргумент — номер изделия или короткий токен.
 
 Форматы: ``c1:<draft_id>:<version>:<action>[:<arg>]`` (кнопки черновика; id и версия нужны для
-проверки устаревания), ``r1:<kind>`` (кнопки без черновика: повтор хода, список заказов).
+проверки устаревания), ``r1:<kind>`` (кнопки без черновика: повтор хода, список заказов),
+``o1:<order_id>`` (деталь заказа), ``o2:<order_id>`` (дозаказ новым черновиком).
 """
 
 import re
@@ -31,6 +32,7 @@ RETRY_KINDS = frozenset({"engine", "orders"})
 
 _ARG = re.compile(r"^-?\d+(:\d+)?$")
 _TOKEN = re.compile(r"^[0-9a-z]{1,16}$")
+_ORDER_ID = re.compile(r"^[0-9A-Za-z-]{1,24}$")
 
 
 class CallbackError(ValueError):
@@ -78,6 +80,20 @@ def encode_retry(kind: str) -> str:
     return _checked(f"r1:{kind}")
 
 
+def encode_order(order_id: str) -> str:
+    """Кнопка детали заказа: ``o1:<order_id>``."""
+    if not _ORDER_ID.match(order_id):
+        raise CallbackError("bad order id")
+    return _checked(f"o1:{order_id}")
+
+
+def encode_reorder(order_id: str) -> str:
+    """Кнопка дозаказа (новый черновик по мотивам заказа): ``o2:<order_id>``."""
+    if not _ORDER_ID.match(order_id):
+        raise CallbackError("bad order id")
+    return _checked(f"o2:{order_id}")
+
+
 def decode(data: str) -> Action:
     """Разбирает callback data в :class:`Action`; на всё остальное поднимает :class:`CallbackError`."""
     _checked(data)
@@ -92,4 +108,6 @@ def decode(data: str) -> Action:
         return Action(name, arg, draft_id=draft_id, version=int(version))
     if parts[0] == "r1" and len(parts) == 2 and parts[1] in RETRY_KINDS:
         return Action("retry", parts[1])
+    if parts[0] in ("o1", "o2") and len(parts) == 2 and _ORDER_ID.match(parts[1]):
+        return Action("order" if parts[0] == "o1" else "reorder", parts[1])
     raise CallbackError("unknown callback")

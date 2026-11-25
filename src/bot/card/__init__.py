@@ -8,7 +8,7 @@ from src.bot.card.actions import (
     apply,
     apply_text,
 )
-from src.bot.card.codec import CallbackError, decode, encode_card, encode_retry
+from src.bot.card.codec import CallbackError, decode, encode_card, encode_order, encode_reorder, encode_retry
 from src.bot.card.render import Button, CardView, render, short_name
 
 __all__ = [
@@ -23,6 +23,8 @@ __all__ = [
     "apply_text",
     "decode",
     "encode_card",
+    "encode_order",
+    "encode_reorder",
     "encode_retry",
     "render",
     "short_name",

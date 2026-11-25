@@ -13,11 +13,11 @@ import pytest
 from telegram import Bot, InlineKeyboardMarkup, Update
 from telegram.ext import ApplicationBuilder
 
+from src.adapters.factory_orders import make_order_repository
 from src.bot.app import build_handlers, register
 from src.bot.handlers import BUSY_TEXT, CALLBACK_BUSY, HELP_TEXT, REFUSAL, VOICE_HINT
 from src.config import Config
 from src.engine.fake_engine import FakeEngine
-from src.interfaces.fakes import FakeOrderRepository
 from src.models import EngineOutcome, Order, OrderItem
 from src.session.store import SessionStore
 
@@ -130,7 +130,8 @@ class Harness:
 @pytest.fixture
 async def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "FRICTION_LOG", str(tmp_path / "friction.jsonl"))
-    orders = FakeOrderRepository()
+    # Один репозиторий на процесс: бот и MCP-инструменты (list_my_orders/get_my_order) видят одни заказы.
+    orders = make_order_repository()
     data_dir = str(tmp_path)
     engine = FakeEngine(data_dir=data_dir)
     handlers = build_handlers(
@@ -144,13 +145,14 @@ async def harness(tmp_path, monkeypatch):
     await app.shutdown()
 
 
-def make_order(order_id="20261124-AAA111", uid=CHAT, status="Новый"):
+def make_order(order_id="20261124-AAA111", uid=CHAT, status="Новый", email=None):
     return Order(
         order_id=order_id,
         created_at=datetime(2026, 11, 24, 12, 0, tzinfo=UTC),
         telegram_user_id=uid,
         customer_name="Павел",
         phone="+375 (29) 000-00-21",
+        email=email,
         items=[OrderItem(item_id="i1", product_type="Окно", width_mm=1000, height_mm=1200, quantity=2)],
         status=status,
     )
@@ -418,6 +420,171 @@ async def test_telegram_id_comes_from_update_not_from_text(harness):
     assert session.telegram_user_id == CHAT
     await harness.press(harness.card_button("Сохранить заказ"))
     assert harness.orders.orders[0].telegram_user_id == CHAT
+
+
+# ------------------------------------------------------------------ этап 6: заказы, статусы, дозаказ
+
+
+async def test_orders_list_shows_own_orders_with_brief_and_buttons(harness, monkeypatch):
+    harness.orders.orders.extend(
+        [
+            make_order(order_id="20261120-AAAAAA", status="Готов"),
+            make_order(),
+            make_order(order_id="20261124-CCC222", uid=OTHER),
+        ]
+    )
+
+    async def boom(chat_id, text):
+        raise AssertionError("модель не вызывается для списка заказов")
+
+    monkeypatch.setattr(harness.engine, "handle", boom)
+    await harness.command("/orders")
+    record = harness.sent()[-1]
+    text = record["text"]
+    assert "20261120-AAAAAA" in text and "20261124-AAA111" in text and "CCC222" not in text
+    assert "Готов" in text and "Новый" in text and "Окно ×2" in text
+    labels = " ".join(harness.buttons(record))
+    assert "20261120-AAAAAA" in labels and "20261124-AAA111" in labels and "CCC222" not in labels
+
+
+async def test_order_detail_shows_full_composition_and_contacts(harness, monkeypatch):
+    harness.orders.orders.append(make_order(email="p@example.com"))
+
+    async def boom(chat_id, text):
+        raise AssertionError("модель не вызывается для детали заказа")
+
+    monkeypatch.setattr(harness.engine, "handle", boom)
+    await harness.command("/orders")
+    await harness.press(harness.card_button("20261124-AAA111"))
+    text = harness.last_text()
+    assert "Заказ № 20261124-AAA111" in text and "Статус: Новый" in text
+    assert "1. Окно — 1000 × 1200 мм — 2 шт." in text
+    assert "Павел" in text and "+375 (29) 000-00-21" in text and "p@example.com" in text
+    assert "🛒 Дозаказать" in harness.buttons(harness.sent()[-1])
+
+
+async def test_foreign_and_unknown_order_number_are_indistinguishable(harness):
+    from src.bot.card import encode_order
+
+    harness.orders.orders.append(make_order(order_id="20261124-BBB222", uid=OTHER))
+    await harness.press(encode_order("20261124-BBB222"))  # чужой заказ
+    foreign = harness.last_text()
+    await harness.press(encode_order("20990101-ZZZ999"))  # несуществующий номер
+    unknown = harness.last_text()
+    assert foreign == unknown and "не найден" in foreign
+    await harness.text("добавь окно к заказу 20261124-BBB222")  # текстом — тот же отказ
+    assert "не найден" in harness.last_text()
+
+
+async def test_status_change_is_visible_on_next_open_without_restart(harness):
+    harness.orders.orders.append(make_order())
+    await harness.command("/orders")
+    assert "Новый" in harness.last_text()
+    harness.orders.orders[0].status = "В работе"  # менеджер поменял статус в таблице
+    await harness.command("/orders")
+    assert "В работе" in harness.last_text()
+
+
+async def test_status_question_by_number_uses_readonly_tool(harness):
+    harness.orders.orders.append(make_order(status="В работе"))
+    await harness.text("какой статус у заказа 20261124-AAA111?")
+    assert "В работе" in harness.last_text()
+    assert harness.store().load_session().order_draft is None
+
+
+async def test_reorder_creates_a_new_draft_and_a_second_row(harness):
+    await harness.text("Здравствуйте! Нужно окно 1000х1200, 2 шт. Павел, +375 29 000-00-21")
+    await harness.press(harness.card_button("Сохранить заказ"))
+    first = harness.orders.orders[0].model_copy(deep=True)
+    await harness.text(f"добавь ещё окно 1000х1000 — 1 шт к заказу {first.order_id}")
+    draft = harness.store().load_session().order_draft
+    assert draft is not None
+    assert draft.contact.name == "Павел" and draft.contact.phone == "+375 (29) 000-00-21"
+    assert [(i.product_type, i.width_mm, i.height_mm, i.quantity) for i in draft.items] == [("Окно", 1000, 1000, 1)]
+    await harness.press(harness.card_button("Сохранить заказ"))
+    assert len(harness.orders.orders) == 2
+    second = harness.orders.orders[1]
+    assert second.order_id != first.order_id and second.status == "Новый"
+    assert harness.orders.orders[0] == first, "первая строка не изменилась"
+    assert [(i.width_mm, i.height_mm, i.quantity) for i in second.items] == [(1000, 1000, 1)]
+
+
+async def test_reorder_button_starts_a_fresh_draft_without_copying_items(harness):
+    harness.orders.orders.append(make_order())
+    await harness.command("/orders")
+    await harness.press(harness.card_button("20261124-AAA111"))
+    await harness.press(harness.card_button("🛒 Дозаказать"))
+    draft = harness.store().load_session().order_draft
+    assert draft is not None and draft.items == []
+    assert draft.contact.name == "Павел"
+    texts = [r["text"] for r in harness.sent() if r["text"]]
+    assert any("не изменится" in t for t in texts)
+
+
+@pytest.mark.parametrize(
+    "status,fragment",
+    [("В работе", "в работе"), ("Готов", "готов"), ("Отменён", "отменён"), ("В архиве", "уточняется")],
+)
+async def test_saved_order_cannot_be_modified_text_or_callback(harness, monkeypatch, status, fragment):
+    monkeypatch.setattr(Config, "MANAGER_CONTACT", "+375 29 999-99-99")
+    order = make_order()
+    order.status = status  # присвоение без валидации — как чтение статуса из таблицы
+    harness.orders.orders.append(order)
+    await harness.text("добавь окно к заказу 20261124-AAA111")
+    text = harness.last_text()
+    assert fragment in text.lower()
+    if status != "Отменён":
+        assert "+375 29 999-99-99" in text
+    assert harness.store().load_session().order_draft is None
+    # callback: кнопка дозаказа отрисована при статусе «Новый», но к нажатию статус уже сменился
+    harness.orders.orders[0].status = "Новый"
+    await harness.command("/orders")
+    await harness.press(harness.card_button("20261124-AAA111"))
+    harness.orders.orders[0].status = status
+    await harness.press(harness.card_button("🛒 Дозаказать"))
+    assert harness.store().load_session().order_draft is None
+    assert len(harness.orders.orders) == 1
+
+
+async def test_unknown_status_refusal_logs_a_technical_warning(harness, caplog):
+    import logging
+
+    order = make_order()
+    order.status = "В архиве"
+    harness.orders.orders.append(order)
+    with caplog.at_level(logging.WARNING):
+        await harness.text("добавь окно к заказу 20261124-AAA111")
+    warnings = [r for r in caplog.records if "unsupported status" in r.getMessage()]
+    assert warnings and "20261124-AAA111" in warnings[0].getMessage()
+    assert "Павел" not in warnings[0].getMessage() and "+375" not in warnings[0].getMessage()
+
+
+async def test_empty_manager_contact_gives_a_neutral_refusal(harness, monkeypatch):
+    monkeypatch.setattr(Config, "MANAGER_CONTACT", "")
+    order = make_order()
+    order.status = "В работе"
+    harness.orders.orders.append(order)
+    await harness.text("добавь окно к заказу 20261124-AAA111")
+    text = harness.last_text()
+    assert "менеджер" in text and "+375" not in text and "@" not in text
+
+
+async def test_status_read_error_is_a_safe_refusal(harness):
+    harness.orders.orders.append(make_order())
+    harness.orders.fail("get_order", times=1)
+    await harness.text("добавь окно к заказу 20261124-AAA111")
+    assert "Не удалось загрузить заказы" in harness.last_text()
+    assert harness.store().load_session().order_draft is None
+
+
+async def test_viewing_orders_keeps_the_current_draft(harness):
+    await harness.text("окно 500х500 — 2 шт. Павел, +375 29 000-00-21")
+    before = harness.store().load_session().order_draft
+    harness.orders.orders.append(make_order())
+    await harness.command("/orders")
+    await harness.press(harness.card_button("20261124-AAA111"))
+    await harness.press(harness.card_button("⬅️ К списку"))
+    assert harness.store().load_session().order_draft == before
 
 
 async def test_logs_have_no_personal_data(harness, tmp_path):
