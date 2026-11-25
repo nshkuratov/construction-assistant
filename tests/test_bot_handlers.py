@@ -224,6 +224,17 @@ async def test_fix_first_item_by_text_keeps_the_rest(harness):
     assert draft.contact.name == "Павел"
 
 
+async def test_text_correction_after_item_edit_returns_to_the_main_card(harness):
+    await harness.text("окно 500х500 — 2 шт, окно 1000х1000 — 1 шт. Павел, +375 29 000-00-21")
+    await harness.press(harness.card_button("✏️ 1"))
+    assert harness.store().load_session().ui.view == "item_edit"
+    await harness.text("у первого окна ширина 550")
+    card = harness.sent(chat_id=CHAT)[-1]
+    assert "1. Окно — 550 × 500 мм — 2 шт." in card["text"]
+    assert "2. Окно — 1000 × 1000 мм — 1 шт." in card["text"]
+    assert "Сохранить заказ" in " ".join(harness.buttons(card))
+
+
 async def test_add_edit_delete_item_via_buttons(harness):
     await harness.text("окно 500х500 — 2 шт. Павел, +375 29 000-00-21")
     await harness.press(harness.card_button("➕ Изделие"))

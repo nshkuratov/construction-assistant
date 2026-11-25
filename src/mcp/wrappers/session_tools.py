@@ -22,7 +22,15 @@ from src.domain.orders import (
 )
 from src.mcp.errors import VALIDATION, ToolError
 from src.mcp.registry import register_tool
-from src.models import ChatSession, Clarification, CustomerContact, EngineOutcome, OrderDraft, OrderItem
+from src.models import (
+    ChatSession,
+    Clarification,
+    CustomerContact,
+    EngineOutcome,
+    OrderDraft,
+    OrderItem,
+    UiState,
+)
 from src.session.store import SessionStore, new_draft_id
 from src.utils.persistence import append_jsonl, atomic_write_json, safe_load_json
 
@@ -177,6 +185,7 @@ def propose_draft(params: dict) -> dict:
     def _store(s: ChatSession) -> None:
         s.order_draft = draft
         s.clarification = None
+        s.ui = UiState()  # после изменения черновика карточка показывает основной вид
 
     saved = store.update_session(_store)
     _mark_draft_stored(store, saved)
@@ -224,6 +233,7 @@ def update_draft(params: dict) -> dict:
     def _store(s: ChatSession) -> None:
         s.order_draft = updated
         s.clarification = None
+        s.ui = UiState()  # после изменения черновика карточка показывает основной вид
 
     saved = store.update_session(_store)
     _mark_draft_stored(store, saved)
@@ -238,6 +248,7 @@ def ask_question(params: dict) -> dict:
 
     def _store(s: ChatSession) -> None:
         s.clarification = clarification
+        s.ui = UiState()  # вопрос показывается вместе с основным видом карточки
 
     saved = store.update_session(_store)
     state = _turn_state(store, saved)

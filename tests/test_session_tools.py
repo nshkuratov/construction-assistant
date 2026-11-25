@@ -210,6 +210,20 @@ def test_ask_question_is_stored_and_finish_turn_question_is_consistent(chat):
     assert chat.load_session().turn_outcome.outcome == "question"
 
 
+def test_draft_mutations_reset_the_card_view(chat):
+    from src.models import UiState
+
+    chat.update_session(lambda s: setattr(s, "ui", UiState(view="item_edit", line_id=1)))
+    call("propose_draft", items=[item()])
+    assert chat.load_session().ui.view == "card"
+    chat.update_session(lambda s: setattr(s, "ui", UiState(view="contact_edit")))
+    call("update_draft", expected_version=1, ops=[{"op": "set_contact", "name": "Иван"}])
+    assert chat.load_session().ui.view == "card"
+    chat.update_session(lambda s: setattr(s, "ui", UiState(view="item_edit", line_id=1)))
+    call("ask_question", question="?")
+    assert chat.load_session().ui.view == "card"
+
+
 def test_non_request_finishes_with_answer_and_no_draft(chat):
     chat.begin_turn()
     assert call("finish_turn", outcome="answer", message="Я помогаю только с заказами окон и дверей.")["ok"]
